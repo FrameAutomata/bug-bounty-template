@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+"""PreToolUse guard for Bash and Monitor, beside scope-guard.
+
+scope-guard decides where traffic may go. This one decides how much, and from
+whom:
+  - a scanner needs rate and concurrency flags at or below rate-limit.txt
+  - one scanner at a time
+  - a target list given to a scanner must pass `scope-guard --filter`
+  - no redirect following, host fuzzing or other ways for a scanner to wander
+  - no bulk or unpaced curl
+  - offline agents send nothing
+  - found credentials are not verified against live services
+  - the files that define the rules are not edited from the shell
+
+Exit 0 hands the call back to the permission rules; exit 2 blocks it. It reads
+the command as text, so it catches forgotten and wrong flags. It cannot see the
+requests a script makes, and it is not a sandbox against a determined bypass.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+
+# Agents that only read and write files (see .claude/agents/).
+OFFLINE_AGENTS = {"mythos-auditor", "haiku-triage", "sonnet-reporter"}
+
+# require: flag groups that must be present, each with a value from 1 to the
+# limit. forbid: flags that lift the limit or leave the target. lists: flags that
+# name a file of targets.
+SCANNERS = {
+    "nuclei": {
+        "require": [("rl", "rate-limit"), ("c", "concurrency")],
+        "forbid": ("rld", "rate-limit-duration", "rlm", "rate-limit-minute",
+                   "per-host-rate-limit", "dast", "fuzz", "dts", "dast-server",
+                   "code", "fr", "follow-redirects"),
+        "lists": ("l", "list"),
+    },
+    "httpx": {
+        "require": [("rl", "rate-limit"), ("t", "threads")],
+        "forbid": ("rlm", "rate-limit-minute", "fr", "follow-redirects"),
+        "lists": ("l", "list"),
+    },
+    "katana": {
+        "require": [("rl", "rate-limit"), ("c", "concurrency")],
+        "forbid": ("rlm", "rate-limit-minute", "ns", "no-scope"),
+        "lists": ("list", "u"),
+    },
+    "ffuf": {"require": [("rate",), ("t",)], "forbid": ("r",), "lists": ()},
+    "arjun": {"require": [("rate-limit",), ("t",)], "forbid": (), "lists": ("i",)},
+    "dnsx": {"require": [("rl", "rate-limit")], "forbid": (), "lists": ("l", "list")},
+}
+UNSUPPORTED = {"dalfox", "sqlmap", "feroxbuster", "gobuster", "wfuzz", "nikto",
+               "nmap", "masscan", "naabu"}
+FETCHERS = {"curl", "wget", "wget2", "aria2c", "http", "https", "xh"}
+NETWORK = set(SCANNERS) | UNSUPPORTED | FETCHERS | {
+    "subfinder", "gau", "interactsh-client", "nc", "ncat", "netcat", "telnet",
+    "ssh", "scp", "sftp", "socat", "dig", "host", "nslookup", "ping", "whois"}
+WRAPPERS = {"env", "sudo", "doas", "nohup", "nice", "ionice", "time", "timeout",
+            "stdbuf", "setsid", "command", "exec", "xargs", "parallel", "watch",
+            "flock", "chronic"}
+# Wrapper options whose value is the next word, so it is not mistaken for the
+# command being wrapped.
+WRAPPER_VALUES = {
+    "xargs": {"-I", "-n", "-P", "-d", "-a", "-E", "-L", "-s"},
+    "sudo": {"-u", "-g", "-C", "-p"}, "doas": {"-u", "-C"},
+    "env": {"-u", "-C", "-S"}, "timeout": {"-s", "-k", "--signal", "--kill-after"},
+    "nice": {"-n"}, "ionice": {"-c", "-n"}, "stdbuf": {"-i", "-o", "-e"},
+    "watch": {"-n"}, "flock": {"-w", "-E"}, "parallel": {"-j", "-P"},
+}
+SHELLS = {"bash", "sh", "zsh", "dash"}
+KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "{", "}"}
+INTERPRETER = re.compile(r"^(python[0-9.]*|node|deno|bun|ruby|perl|php)$")
+MENTIONS_TRAFFIC = re.compile(
+    r"\b(%s)\b" % "|".join(sorted(set(SCANNERS) | UNSUPPORTED | FETCHERS)))
+PROTECTED = re.compile(
+    r"(^|/)(scope\.txt|rate-limit\.txt|program\.md)$"
+    r"|(^|/)\.claude(/(hooks|agents|settings[^/]*\.json)(/|$)|/?$)")
+
+
+def block(message):
+    print(f"traffic-guard: {message}", file=sys.stderr)
+    sys.exit(2)
+
+
+def tool_name(word):
+    return os.path.basename(word).removeprefix(".").removesuffix("-wrapped")
+
+
+class Stage:
+    def __init__(self, words, redirects, piped, separator):
+        self.words, self.redirects = words, redirects
+        self.piped, self.separator = piped, separator
+
+
+class Command:
+    def __init__(self, name, args, stage, wrappers):
+        self.name, self.args = name, args
+        self.stage, self.wrappers = stage, wrappers
+
+
+def strip_heredocs(text):
+    """Drop here-document bodies, which are data, unless a shell reads them."""
+    lines, kept, i = text.split("\n"), [], 0
+    while i < len(lines):
+        line = lines[i]
+        kept.append(line)
+        i += 1
+        for match in re.finditer(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_]\w*)\1", line):
+            body = []
+            while i < len(lines) and lines[i].strip() != match.group(2):
+                body.append(lines[i])
+                i += 1
+            i += 1
+            if re.search(r"(^|[\s;&|(/])(ba|z|da)?sh\b", line):
+                kept.extend(body)
+    return "\n".join(kept)
+
+
+def stages(text):
+    """Split a shell command into pipeline stages, honouring quotes."""
+    found, words, redirects = [], [], []
+    word, operator, piped = None, None, False
+    i, length = 0, len(text)
+
+    def end_word():
+        nonlocal word, operator
+        if word is None:
+            return
+        if operator:
+            redirects.append((operator, word))
+            operator = None
+        else:
+            words.append(word)
+        word = None
+
+    def end_stage(separator):
+        nonlocal words, redirects, piped
+        end_word()
+        if words or redirects:
+            found.append(Stage(words, redirects, piped, separator))
+        words, redirects = [], []
+        piped = separator == "|"
+
+    while i < length:
+        char = text[i]
+        if char == "'":
+            end = text.index("'", i + 1)
+            word = (word or "") + text[i + 1:end]
+            i = end + 1
+        elif char == '"':
+            end, quoted = i + 1, []
+            while text[end] != '"':
+                if text[end] == "\\" and text[end + 1] in '"\\$`':
+                    end += 1
+                quoted.append(text[end])
+                end += 1
+            word = (word or "") + "".join(quoted)
+            i = end + 1
+        elif char == "\\":
+            if i + 1 < length and text[i + 1] != "\n":
+                word = (word or "") + text[i + 1]
+            i += 2
+        elif char == "#" and word is None:
+            end = text.find("\n", i)
+            i = length if end < 0 else end
+        elif char in "<>" or text[i:i + 2] == "&>":
+            if word is not None and word.isdigit():
+                word = None
+            end_word()
+            match = re.compile(r"[<>&|]+").match(text, i)
+            operator, i = match.group(), match.end()
+        elif char in " \t\r":
+            end_word()
+            i += 1
+        elif char in ";&|()`\n":
+            pair = text[i:i + 2]
+            separator = pair if pair in ("||", "&&", ";;") else char
+            end_stage(separator)
+            i += len(separator)
+        else:
+            word = (word or "") + char
+            i += 1
+    end_stage("")
+    return found
+
+
+def wrapped(wrapper, words, i):
+    """Index of the command that `wrapper`, whose options start at i, runs."""
+    positional = 1 if wrapper == "flock" else 0
+    while i < len(words):
+        word = words[i]
+        if word.startswith("-"):
+            i += 2 if word in WRAPPER_VALUES.get(wrapper, ()) else 1
+        elif re.match(r"[A-Za-z_]\w*=", word) or (
+                wrapper == "timeout" and re.fullmatch(r"\d+(\.\d+)?[smhd]?", word)):
+            i += 1
+        elif positional:
+            positional -= 1
+            i += 1
+        else:
+            break
+    return i
+
+
+def launched(name, words, i):
+    """Index of the command after `nix develop -c`, `nix shell -c` or
+    `direnv exec <dir>`, or past the end when there is none."""
+    rest = words[i + 1:]
+    if name == "direnv" and rest[:1] == ["exec"]:
+        return i + 3
+    if name == "nix" and {"develop", "shell"} & set(rest):
+        for j, arg in enumerate(rest):
+            if arg in ("-c", "--command"):
+                return i + 2 + j
+    return len(words)
+
+
+def commands(text, depth=0):
+    """Every command in a shell line, looking through wrappers and `sh -c`."""
+    result = []
+    if depth > 4:
+        block("commands are nested too deeply to check")
+    for stage in stages(strip_heredocs(text)):
+        words, i, wrappers = stage.words, 0, []
+        while i < len(words) and (words[i] in KEYWORDS
+                                  or re.match(r"[A-Za-z_]\w*\+?=", words[i])):
+            if words[i] in ("while", "until"):
+                wrappers.append("loop")
+            i += 1
+        for word in words:
+            inner = re.search(r"\$\((.*)\)", word, re.S)
+            if inner:
+                result += commands(inner.group(1), depth + 1)
+        if i >= len(words):
+            if stage.redirects or wrappers:
+                result.append(Command("", [], stage, wrappers))
+            continue
+        name = tool_name(words[i])
+        if name == "for":
+            wrappers.append("loop")
+        while not (name == "command" and {"-v", "-V"} & set(words)):
+            j = (wrapped(name, words, i + 1) if name in WRAPPERS
+                 else launched(name, words, i))
+            if j >= len(words):
+                break
+            wrappers.append(name)
+            i, name = j, tool_name(words[j])
+        args = words[i + 1:]
+        if name == "nix" and "run" in args:
+            # `nix run nixpkgs#nuclei -- <args>` runs what follows the `#`.
+            package = next((w for w in args[args.index("run") + 1:] if "#" in w), None)
+            if package:
+                name = tool_name(package.rpartition("#")[2].rpartition(".")[2])
+                args = args[args.index("--") + 1:] if "--" in args else []
+        if name == "nix-shell":
+            for j, arg in enumerate(args[:-1]):
+                if arg in ("--run", "--command"):
+                    result += commands(args[j + 1], depth + 1)
+        if name == "find":
+            for j, arg in enumerate(args[:-1]):
+                if arg in ("-exec", "-execdir"):
+                    result.append(Command(tool_name(args[j + 1]), args[j + 2:], stage,
+                                          wrappers + ["xargs"]))
+        if name in SHELLS:
+            for j, arg in enumerate(args[:-1]):
+                if re.fullmatch(r"-[a-z]*c[a-z]*", arg):
+                    result += commands(args[j + 1], depth + 1)
+                    break
+        elif name == "eval":
+            result += commands(" ".join(args), depth + 1)
+        result.append(Command(name, args, stage, wrappers))
+    return result
+
+
+def flags(args):
+    """(name, value) for each -flag; the value is after `=` or the next word."""
+    found = []
+    for i, arg in enumerate(args):
+        if len(arg) > 1 and arg.startswith("-"):
+            name, equals, value = arg.lstrip("-").partition("=")
+            if not equals:
+                value = args[i + 1] if i + 1 < len(args) else ""
+            found.append((name, value))
+    return found
+
+
+def informational(command):
+    """True for calls that only print help, a version or a template check."""
+    names = {name for name, _ in flags(command.args)}
+    if names & {"h", "help", "version", "hc", "health-check"}:
+        return True
+    if command.name == "ffuf" and "V" in names:
+        return True
+    if command.name == "nuclei" and names & {"validate", "tl", "tgl"}:
+        return True
+    return bool(names & {"ut", "update-templates", "up", "update"}
+                and not names & {"u", "target", "l", "list"})
+
+
+def read_limit(project):
+    try:
+        with open(os.path.join(project, "rate-limit.txt"), encoding="utf-8") as handle:
+            for line in handle:
+                value = line.split("#")[0].strip()
+                if value and int(value) >= 1:
+                    return int(value)
+                if value:
+                    break
+    except (OSError, ValueError):
+        pass
+    block("rate-limit.txt does not hold a number of requests per second. "
+          "Ask the user for the program's limit; the user writes the file.")
+
+
+def running_scanner():
+    if not os.path.isdir("/proc"):
+        return None
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as handle:
+                argv = [w.decode(errors="replace") for w in handle.read().split(b"\0")[:2]]
+        except OSError:
+            continue
+        if not argv or not argv[0]:
+            continue
+        name = tool_name(argv[0])
+        if INTERPRETER.match(name) and len(argv) > 1:
+            name = tool_name(argv[1])
+        if name in SCANNERS:
+            return f"{name} (pid {pid})"
+    return None
+
+
+def scope_rejects(targets, project):
+    """The targets that `scope-guard --filter` does not let through."""
+    if not targets:
+        return []
+    run = subprocess.run(
+        ["bash", os.path.join(project, ".claude/hooks/scope-guard"), "--filter"],
+        input="".join(f"{t}\n" for t in targets), capture_output=True, text=True,
+        env={**os.environ, "CLAUDE_PROJECT_DIR": project}, timeout=50)
+    if run.returncode != 0:
+        block(f"the scope filter failed: {run.stderr.strip()}")
+    kept = set(run.stdout.splitlines())
+    return [t for t in targets if t not in kept]
+
+
+class Context:
+    def __init__(self, text, found, project, cwd):
+        self.text, self.commands = text, found
+        self.project, self.cwd = project, cwd
+        self.loop = any("loop" in c.wrappers for c in found)
+
+    def path(self, value):
+        if re.search(r"[$`*?]", value):
+            block(f"{value}: a file of targets needs a literal path")
+        if not os.path.isabs(value) and any(c.name in ("cd", "pushd") for c in self.commands):
+            block(f"{value}: give an absolute path when the command changes directory")
+        return os.path.normpath(os.path.join(self.cwd, os.path.expanduser(value)))
+
+    def writes(self):
+        for command in self.commands:
+            for operator, target in command.stage.redirects:
+                if ">" in operator:
+                    yield target
+            for name, value in flags(command.args):
+                if name in ("o", "output"):
+                    yield value
+
+
+def check_list(value, context):
+    if "://" in value or "," in value:
+        return  # a URL, which scope-guard reads itself
+    path = context.path(value)
+    if any(os.path.normpath(os.path.join(context.cwd, w)) == path for w in context.writes()):
+        block(f"{value} is written by this same command. Write the list first, "
+              "then scan it in a second command, so it can be checked.")
+    if not os.path.isfile(path):
+        block(f"the target list {value} does not exist, so it cannot be checked")
+    with open(path, encoding="utf-8", errors="replace") as handle:
+        targets = [t.strip() for t in handle if t.strip() and not t.strip().startswith("#")]
+    rejected = scope_rejects(targets, context.project)
+    if rejected:
+        examples = ", ".join(t[:80] for t in rejected[:3])
+        block(f"{value} holds {len(rejected)} targets that scope.txt does not allow "
+              f"(for example {examples}). Run it through "
+              "`bash .claude/hooks/scope-guard --filter` first.")
+
+
+def check_ffuf(command, context):
+    keywords = {"FUZZ"}
+    for name, value in flags(command.args):
+        if name == "w" and ":" in value:
+            keywords.add(value.rsplit(":", 1)[1])
+    hosts = []
+    for name, value in flags(command.args):
+        if name == "u":
+            hosts.append(value.split("://", 1)[-1].split("/", 1)[0])
+        elif name == "H" and value.lower().startswith("host:"):
+            hosts.append(value.split(":", 1)[1].strip())
+        elif name == "request":
+            path = context.path(value)
+            if not os.path.isfile(path):
+                block(f"the request file {value} does not exist, so it cannot be checked")
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                found = re.findall(r"(?im)^host:[ \t]*(\S+)", handle.read())
+            if not found:
+                block(f"{value} has no Host header to check")
+            hosts += found
+            if any(k in h for k in keywords for h in found):
+                continue
+            if scope_rejects(found, context.project):
+                block(f"{value} names a host that scope.txt does not allow")
+    if any(keyword in host for keyword in keywords for host in hosts):
+        block("fuzzing the host name can reach excluded hosts. Resolve candidate "
+              "names with dnsx, filter them, then test the ones that are in scope.")
+
+
+def check_scanner(command, context):
+    name, rules = command.name, SCANNERS[command.name]
+    limit = read_limit(context.project)
+    if {"xargs", "parallel"} & set(command.wrappers):
+        block(f"{name} under xargs or parallel hides the targets and multiplies the "
+              "rate. Pass a filtered list with -l.")
+    if context.loop and any(c.stage.separator == "&" for c in context.commands):
+        block(f"{name} backgrounded inside a loop would run in parallel")
+
+    given = flags(command.args)
+    hint = (" If plain `httpx` is the Python client on this machine, use the full "
+            "path of ProjectDiscovery's httpx." if name == "httpx" else "")
+    for group in rules["require"]:
+        values = [v for n, v in given if n in group]
+        if not values:
+            block(f"{name} needs -{group[0]} set to {limit} or less.{hint}")
+        if not all(v.isdigit() and 1 <= int(v) <= limit for v in values):
+            block(f"{name}: -{group[0]} must be a number from 1 to {limit}")
+    for flag, value in given:
+        if flag in rules["forbid"]:
+            block(f"{name}: -{flag} is not allowed, it can lift the rate limit or "
+                  "leave the target")
+        if flag in ("u", "url", "target", "d", "domain") and re.search(r"[$`]", value):
+            block(f"{name}: a target held in a variable cannot be checked")
+
+    if name == "nuclei" and not any(
+            n in ("etags", "exclude-tags") and "dos" in v.split(",") for n, v in given):
+        block("nuclei needs -etags including dos, because programs forbid DoS testing")
+    if name == "katana" and not any(
+            n in ("fs", "field-scope") and v == "fqdn" for n, v in given):
+        block("katana needs -fs fqdn so the crawl stays on the seed host")
+    if name == "ffuf":
+        check_ffuf(command, context)
+    elif command.stage.piped or any("<" in op for op, _ in command.stage.redirects):
+        block(f"targets that {name} reads from a pipe or stdin cannot be checked. "
+              "Write them to a file, filter it, and pass it with -l.")
+
+    for flag, value in given:
+        if flag in rules["lists"] and value:
+            if name == "katana" and flag == "u" and not os.path.isfile(
+                    os.path.join(context.cwd, value)):
+                continue
+            check_list(value, context)
+
+    other = running_scanner()
+    if other:
+        block(f"{other} is still running; one scanning tool at a time")
+
+
+def check_fetcher(command, context):
+    name, args = command.name, command.args
+    if name == "curl" and any(a.startswith("--parallel") or
+                              re.fullmatch(r"-[A-Za-z0-9#]*Z[A-Za-z0-9#]*", a) for a in args):
+        block("parallel curl ignores the rate limit")
+    if any(re.search(r"\{-?\d+\.\.-?\d+", a) or
+           ("://" in a and re.search(r"\[(\d+-\d+|[A-Za-z]-[A-Za-z])(:\d+)?\]", a))
+           for a in args):
+        block("a URL range sends bulk requests. Test single IDs, from your own accounts.")
+    if name.startswith("wget") and {"-r", "-m", "--recursive", "--mirror"} & set(args):
+        block("recursive wget follows links out of scope; use katana")
+    if {"xargs", "parallel"} & set(command.wrappers):
+        block(f"{name} under xargs or parallel is unpaced; use a loop with a sleep")
+    if context.loop:
+        limit = read_limit(context.project)
+        pauses = [c.args[0].rstrip("s") for c in context.commands
+                  if c.name == "sleep" and c.args]
+        if not any(re.fullmatch(r"\d*\.?\d+", p) and float(p) >= 1 / limit for p in pauses):
+            block(f"a loop of requests needs a sleep of at least {1 / limit:g} s")
+
+
+def check_protected(found):
+    for command in found:
+        targets = [t for op, t in command.stage.redirects if ">" in op]
+        plain = [a for a in command.args if not a.startswith("-")]
+        if command.name in ("rm", "mv", "tee", "truncate", "chmod", "chown", "shred"):
+            targets += plain
+        elif command.name in ("cp", "ln", "install", "rsync"):
+            targets += plain[-1:]
+        elif command.name == "sed" and any(a.startswith(("-i", "--in-place")) for a in command.args):
+            targets += plain
+        if any(PROTECTED.search(t) for t in targets):
+            block("scope.txt, rate-limit.txt, program.md and the guard settings are "
+                  "the user's to change. Ask the user.")
+
+
+def check_offline(context, agent):
+    for command in context.commands:
+        name = command.name
+        if ((name in NETWORK and not informational(command))
+                or (name == "git" and {"clone", "fetch", "pull", "push", "ls-remote"} & set(command.args))
+                or (INTERPRETER.match(name) and "://" in context.text)):
+            block(f"{agent} works offline and may not run {name} here. Return the "
+                  "request to the caller, who can run it under the rate limit.")
+    if re.search(r"/dev/(tcp|udp)/", context.text):
+        block(f"{agent} works offline")
+
+
+def main():
+    call = json.load(sys.stdin)
+    text = call.get("tool_input", {}).get("command") or ""
+    if not text:
+        return
+    cwd = call.get("cwd") or os.getcwd()
+    project = os.environ.get("CLAUDE_PROJECT_DIR") or cwd
+    try:
+        found = commands(text)
+    except (ValueError, IndexError):
+        if MENTIONS_TRAFFIC.search(text):
+            block("this command cannot be parsed; simplify the quoting")
+        return
+    context = Context(text, found, project, cwd)
+
+    check_protected(found)
+    agent = call.get("agent_type", "")
+    if agent in OFFLINE_AGENTS:
+        check_offline(context, agent)
+
+    scanners = []
+    for command in found:
+        name = command.name
+        if name.startswith("$") and MENTIONS_TRAFFIC.search(text):
+            block("call the tool by its name or path, not through a variable")
+        if name == "trufflehog" and not informational(command) and "--no-verification" not in command.args:
+            block("trufflehog needs --no-verification: verifying logs in with what it finds")
+        if name in UNSUPPORTED and not informational(command):
+            block(f"this guard cannot verify the rate of {name}. Ask the user.")
+        if name in FETCHERS and not informational(command):
+            check_fetcher(command, context)
+        if name in SCANNERS and not informational(command):
+            scanners.append(command)
+    if len(scanners) > 1:
+        block("one scanning tool at a time: run them as separate commands")
+    if scanners:
+        check_scanner(scanners[0], context)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except BaseException as error:  # any other exit code would let the call run
+        block(f"internal error ({type(error).__name__}: {error}); failing closed")

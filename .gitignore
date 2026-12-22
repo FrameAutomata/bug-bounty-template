@@ -1,0 +1,13 @@
+# Program work stays out of git, and so out of the Nix store: `nix develop`
+# copies tracked files there, where every local user can read them. These can
+# also hold tokens, personal data and undisclosed vulnerabilities.
+/recon/
+/findings/
+/source/
+*.burp
+*.har
+/.claude/settings.local.json
+
+/.direnv/
+/result
+__pycache__/
