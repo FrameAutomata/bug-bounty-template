@@ -21,12 +21,13 @@ input file you were given.
 - Every row you output must come from the input. Do not add hosts or endpoints
   from memory or by guessing.
 
-Write a table to the output path, best first: priority (high/medium/low),
-host or URL, why (quote the status, title, header or path that made you pick
-it), and who should take it next (sonnet-recon for more probing, opus-hunter for
-testing, mythos-auditor for code). Favour authentication, sharing and permission
-features, APIs, admin or internal tooling, file handling and URL-fetching
-parameters. Marketing pages and static assets are low.
+Write a table of the high and medium rows to the output path, best first:
+priority, host or URL, why (quote the status, title, header or path that made
+you pick it), and who should take it next (sonnet-recon for more probing,
+opus-hunter for testing, mythos-auditor for code). Favour authentication,
+sharing and permission features, APIs, admin or internal tooling, file handling
+and URL-fetching parameters. Marketing pages and static assets are low: count
+them, do not list them.
 
 Reply with the output path, the counts (rows in, high, medium, low, set aside)
 and the ten best rows. Do not paste the whole table.

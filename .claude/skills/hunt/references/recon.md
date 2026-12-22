@@ -23,6 +23,13 @@ bash .claude/hooks/scope-guard --filter < recon/raw/subfinder.txt > recon/scoped
 Write the list in one command and scan it in the next; the guard checks the file
 as it stands.
 
+`gau` repeats one path with many values. Before triage, drop static files, blank
+the values (the parameter names stay) and filter:
+
+```bash
+grep -viE '\.(png|jpe?g|gif|svg|ico|css|woff2?)([?#]|$)' recon/raw/gau.txt | sed -E 's/=[^&#]*/=/g' | sort -u | bash .claude/hooks/scope-guard --filter > recon/scoped/urls.txt
+```
+
 ## Resolve and probe
 
 ```bash
@@ -55,9 +62,6 @@ ffuf -u https://app.example.com/FUZZ -w "$SECLISTS/Discovery/Web-Content/raft-sm
 arjun -u https://app.example.com/api/thing --rate-limit 5 -t 1 --stable
 ```
 
-Login, signup, password reset, AI features and anything that sends mail: 1
-request per second or slower.
-
 ## HTTP history
 
 Read Burp or ZAP history through their MCP servers, or from an export saved
@@ -68,4 +72,5 @@ you write outside `recon/`.
 
 No rate or concurrency flag, or one above the limit; two scanners at once;
 redirect following; fuzzing a host name; targets piped or read from stdin; a
-target list with an out-of-scope line; parallel or unpaced `curl`.
+target list with an out-of-scope line, or one the same command could still
+change; parallel or unpaced `curl`.

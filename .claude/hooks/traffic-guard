@@ -34,22 +34,24 @@ SCANNERS = {
         "require": [("rl", "rate-limit"), ("c", "concurrency")],
         "forbid": ("rld", "rate-limit-duration", "rlm", "rate-limit-minute",
                    "per-host-rate-limit", "dast", "fuzz", "dts", "dast-server",
-                   "code", "fr", "follow-redirects"),
+                   "code", "fr", "follow-redirects", "config"),
         "lists": ("l", "list"),
     },
     "httpx": {
         "require": [("rl", "rate-limit"), ("t", "threads")],
-        "forbid": ("rlm", "rate-limit-minute", "fr", "follow-redirects"),
+        "forbid": ("rlm", "rate-limit-minute", "fr", "follow-redirects", "config",
+                   "rr", "request"),
         "lists": ("l", "list"),
     },
     "katana": {
         "require": [("rl", "rate-limit"), ("c", "concurrency")],
-        "forbid": ("rlm", "rate-limit-minute", "ns", "no-scope"),
+        "forbid": ("rlm", "rate-limit-minute", "ns", "no-scope", "config"),
         "lists": ("list", "u"),
     },
-    "ffuf": {"require": [("rate",), ("t",)], "forbid": ("r",), "lists": ()},
+    "ffuf": {"require": [("rate",), ("t",)], "forbid": ("r", "config"), "lists": ()},
     "arjun": {"require": [("rate-limit",), ("t",)], "forbid": (), "lists": ("i",)},
-    "dnsx": {"require": [("rl", "rate-limit")], "forbid": (), "lists": ("l", "list")},
+    "dnsx": {"require": [("rl", "rate-limit")], "forbid": ("config",),
+             "lists": ("l", "list")},
 }
 UNSUPPORTED = {"dalfox", "sqlmap", "feroxbuster", "gobuster", "wfuzz", "nikto",
                "nmap", "masscan", "naabu"}
@@ -68,8 +70,16 @@ WRAPPER_VALUES = {
     "env": {"-u", "-C", "-S"}, "timeout": {"-s", "-k", "--signal", "--kill-after"},
     "nice": {"-n"}, "ionice": {"-c", "-n"}, "stdbuf": {"-i", "-o", "-e"},
     "watch": {"-n"}, "flock": {"-w", "-E"}, "parallel": {"-j", "-P"},
+    **dict.fromkeys(("uv", "uvx"), {"--with", "--with-requirements", "--from",
+                                    "--python", "-p", "--project", "--directory"}),
+    "pipx": {"--spec", "--python"},
 }
 SHELLS = {"bash", "sh", "zsh", "dash"}
+# What may run before a scanner that reads a file, in the same line: none of
+# these changes a file except by a redirect, which is checked on its own.
+LEAVES_FILES = {"cd", "pushd", "mkdir", "echo", "printf", "sleep", "date", "cat",
+                "head", "tail", "wc", "ls", "grep", "test", "[", "true", "set",
+                "export"}
 KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "{", "}"}
 INTERPRETER = re.compile(r"^(python[0-9.]*|node|deno|bun|ruby|perl|php)$")
 MENTIONS_TRAFFIC = re.compile(
@@ -89,9 +99,9 @@ def tool_name(word):
 
 
 class Stage:
-    def __init__(self, words, redirects, piped, separator):
+    def __init__(self, words, redirects, separator):
         self.words, self.redirects = words, redirects
-        self.piped, self.separator = piped, separator
+        self.separator = separator
 
 
 class Command:
@@ -108,20 +118,20 @@ def strip_heredocs(text):
         kept.append(line)
         i += 1
         for match in re.finditer(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_]\w*)\1", line):
-            body = []
-            while i < len(lines) and lines[i].strip() != match.group(2):
-                body.append(lines[i])
-                i += 1
-            i += 1
+            end = next((j for j in range(i, len(lines))
+                        if lines[j].strip() == match.group(2)), None)
+            if end is None:
+                continue  # no closing line: `1<<n`, or a `<<` inside quotes
             if re.search(r"(^|[\s;&|(/])(ba|z|da)?sh\b", line):
-                kept.extend(body)
+                kept.extend(lines[i:end])
+            i = end + 1
     return "\n".join(kept)
 
 
 def stages(text):
     """Split a shell command into pipeline stages, honouring quotes."""
     found, words, redirects = [], [], []
-    word, operator, piped = None, None, False
+    word, operator = None, None
     i, length = 0, len(text)
 
     def end_word():
@@ -136,12 +146,13 @@ def stages(text):
         word = None
 
     def end_stage(separator):
-        nonlocal words, redirects, piped
+        nonlocal words, redirects
         end_word()
         if words or redirects:
-            found.append(Stage(words, redirects, piped, separator))
+            found.append(Stage(words, redirects, separator))
+        elif separator == "|" and found:
+            found[-1].separator = separator  # `(cat list) | httpx`
         words, redirects = [], []
-        piped = separator == "|"
 
     while i < length:
         char = text[i]
@@ -205,11 +216,15 @@ def wrapped(wrapper, words, i):
 
 
 def launched(name, words, i):
-    """Index of the command after `nix develop -c`, `nix shell -c` or
-    `direnv exec <dir>`, or past the end when there is none."""
+    """Index of the command that `nix develop -c`, `nix shell -c`, `direnv exec`,
+    `uvx`, `uv run` or `pipx run` starts, or past the end when there is none."""
     rest = words[i + 1:]
     if name == "direnv" and rest[:1] == ["exec"]:
         return i + 3
+    if name == "uvx":
+        return wrapped(name, words, i + 1)
+    if name in ("uv", "pipx") and "run" in rest[:2]:
+        return wrapped(name, words, i + 2 + rest.index("run"))
     if name == "nix" and {"develop", "shell"} & set(rest):
         for j, arg in enumerate(rest):
             if arg in ("-c", "--command"):
@@ -217,11 +232,48 @@ def launched(name, words, i):
     return len(words)
 
 
+def resolve(words, stage, wrappers, depth):
+    """What the argv `words` runs: its own command, after any that it starts."""
+    if depth > 4:
+        block("commands are nested too deeply to check")
+    i, name = 0, tool_name(words[0])
+    while not (name == "command" and {"-v", "-V"} & set(words)):
+        j = (wrapped(name, words, i + 1) if name in WRAPPERS
+             else launched(name, words, i))
+        if j >= len(words):
+            break
+        wrappers = wrappers + [name]
+        i, name = j, tool_name(words[j])
+    args = words[i + 1:]
+    if name == "nix" and "run" in args:
+        # `nix run nixpkgs#nuclei -- <args>` runs what follows the `#`.
+        package = next((w for w in args[args.index("run") + 1:] if "#" in w), None)
+        if package:
+            name = tool_name(package.rpartition("#")[2].rpartition(".")[2])
+            args = args[args.index("--") + 1:] if "--" in args else []
+    result = []
+    if name == "find":
+        for j, arg in enumerate(args[:-1]):
+            if arg in ("-exec", "-execdir"):
+                result += resolve(args[j + 1:], stage, wrappers + ["xargs"], depth + 1)
+    elif name == "nix-shell":
+        for j, arg in enumerate(args[:-1]):
+            if arg in ("--run", "--command"):
+                result += commands(args[j + 1], depth + 1)
+    elif name in SHELLS:
+        for j, arg in enumerate(args[:-1]):
+            if re.fullmatch(r"-[a-z]*c[a-z]*", arg):
+                result += commands(args[j + 1], depth + 1)
+                break
+    elif name == "eval":
+        result += commands(" ".join(args), depth + 1)
+    result.append(Command(name, args, stage, wrappers))
+    return result
+
+
 def commands(text, depth=0):
     """Every command in a shell line, looking through wrappers and `sh -c`."""
     result = []
-    if depth > 4:
-        block("commands are nested too deeply to check")
     for stage in stages(strip_heredocs(text)):
         words, i, wrappers = stage.words, 0, []
         while i < len(words) and (words[i] in KEYWORDS
@@ -237,40 +289,9 @@ def commands(text, depth=0):
             if stage.redirects or wrappers:
                 result.append(Command("", [], stage, wrappers))
             continue
-        name = tool_name(words[i])
-        if name == "for":
+        if tool_name(words[i]) == "for":
             wrappers.append("loop")
-        while not (name == "command" and {"-v", "-V"} & set(words)):
-            j = (wrapped(name, words, i + 1) if name in WRAPPERS
-                 else launched(name, words, i))
-            if j >= len(words):
-                break
-            wrappers.append(name)
-            i, name = j, tool_name(words[j])
-        args = words[i + 1:]
-        if name == "nix" and "run" in args:
-            # `nix run nixpkgs#nuclei -- <args>` runs what follows the `#`.
-            package = next((w for w in args[args.index("run") + 1:] if "#" in w), None)
-            if package:
-                name = tool_name(package.rpartition("#")[2].rpartition(".")[2])
-                args = args[args.index("--") + 1:] if "--" in args else []
-        if name == "nix-shell":
-            for j, arg in enumerate(args[:-1]):
-                if arg in ("--run", "--command"):
-                    result += commands(args[j + 1], depth + 1)
-        if name == "find":
-            for j, arg in enumerate(args[:-1]):
-                if arg in ("-exec", "-execdir"):
-                    result.append(Command(tool_name(args[j + 1]), args[j + 2:], stage,
-                                          wrappers + ["xargs"]))
-        if name in SHELLS:
-            for j, arg in enumerate(args[:-1]):
-                if re.fullmatch(r"-[a-z]*c[a-z]*", arg):
-                    result += commands(args[j + 1], depth + 1)
-                    break
-        elif name == "eval":
-            result += commands(" ".join(args), depth + 1)
-        result.append(Command(name, args, stage, wrappers))
+        result += resolve(words[i:], stage, wrappers, depth)
     return result
 
 
@@ -289,7 +310,11 @@ def flags(args):
 def informational(command):
     """True for calls that only print help, a version or a template check."""
     names = {name for name, _ in flags(command.args)}
-    if names & {"h", "help", "version", "hc", "health-check"}:
+    asks = {"help", "version", "hc", "health-check"}
+    # To xh and HTTPie, -h is --headers and the request still goes out.
+    if command.name not in ("http", "https", "xh"):
+        asks.add("h")
+    if names & asks:
         return True
     if command.name == "ffuf" and "V" in names:
         return True
@@ -302,21 +327,27 @@ def informational(command):
 def read_limit(project):
     try:
         with open(os.path.join(project, "rate-limit.txt"), encoding="utf-8") as handle:
-            for line in handle:
-                value = line.split("#")[0].strip()
-                if value and int(value) >= 1:
-                    return int(value)
-                if value:
-                    break
+            values = (line.split("#")[0].strip() for line in handle)
+            limit = int(next(filter(None, values), ""))
+        if limit >= 1:
+            return limit
     except (OSError, ValueError):
         pass
     block("rate-limit.txt does not hold a number of requests per second. "
           "Ask the user for the program's limit; the user writes the file.")
 
 
-def running_scanner():
-    if not os.path.isdir("/proc"):
-        return None
+def processes():
+    """(pid, first two words of the command line) for each running process."""
+    if not os.path.isdir("/proc"):  # macOS
+        run = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True,
+                             text=True, errors="replace", timeout=10)
+        if run.returncode != 0:
+            block("cannot list processes to see whether a scanner is running")
+        for line in run.stdout.splitlines():
+            pid, *argv = line.split()
+            yield pid, argv[:2]
+        return
     for pid in os.listdir("/proc"):
         if not pid.isdigit():
             continue
@@ -325,6 +356,11 @@ def running_scanner():
                 argv = [w.decode(errors="replace") for w in handle.read().split(b"\0")[:2]]
         except OSError:
             continue
+        yield pid, argv
+
+
+def running_scanner():
+    for pid, argv in processes():
         if not argv or not argv[0]:
             continue
         name = tool_name(argv[0])
@@ -356,11 +392,27 @@ class Context:
         self.loop = any("loop" in c.wrappers for c in found)
 
     def path(self, value):
+        return os.path.normpath(os.path.join(self.cwd, os.path.expanduser(value)))
+
+    def read(self, value, reader, what):
+        """The text of a file that the scanner `reader` takes targets from, once
+        it is certain that the scanner will see what is checked here."""
         if re.search(r"[$`*?]", value):
-            block(f"{value}: a file of targets needs a literal path")
+            block(f"{value}: a {what} needs a literal path")
         if not os.path.isabs(value) and any(c.name in ("cd", "pushd") for c in self.commands):
             block(f"{value}: give an absolute path when the command changes directory")
-        return os.path.normpath(os.path.join(self.cwd, os.path.expanduser(value)))
+        path = self.path(value)
+        if (self.loop
+                or any(c.name not in LEAVES_FILES
+                       for c in self.commands[:self.commands.index(reader)])
+                or any(self.path(w) == path for w in self.writes())):
+            block(f"{value} could change before it is read. Write the {what} first, "
+                  "then scan it in a second command, so it can be checked.")
+        if not os.path.isfile(path):
+            block(f"the {what} {value} does not exist, so it cannot be checked "
+                  "(a single URL needs its https://)")
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            return handle.read()
 
     def writes(self):
         for command in self.commands:
@@ -372,17 +424,11 @@ class Context:
                     yield value
 
 
-def check_list(value, context):
+def check_list(value, reader, context):
     if "://" in value or "," in value:
         return  # a URL, which scope-guard reads itself
-    path = context.path(value)
-    if any(os.path.normpath(os.path.join(context.cwd, w)) == path for w in context.writes()):
-        block(f"{value} is written by this same command. Write the list first, "
-              "then scan it in a second command, so it can be checked.")
-    if not os.path.isfile(path):
-        block(f"the target list {value} does not exist, so it cannot be checked")
-    with open(path, encoding="utf-8", errors="replace") as handle:
-        targets = [t.strip() for t in handle if t.strip() and not t.strip().startswith("#")]
+    lines = context.read(value, reader, "target list").splitlines()
+    targets = [t.strip() for t in lines if t.strip() and not t.strip().startswith("#")]
     rejected = scope_rejects(targets, context.project)
     if rejected:
         examples = ", ".join(t[:80] for t in rejected[:3])
@@ -392,32 +438,25 @@ def check_list(value, context):
 
 
 def check_ffuf(command, context):
-    keywords = {"FUZZ"}
-    for name, value in flags(command.args):
-        if name == "w" and ":" in value:
-            keywords.add(value.rsplit(":", 1)[1])
-    hosts = []
-    for name, value in flags(command.args):
+    given = flags(command.args)
+    keywords = {"FUZZ"} | {v.rsplit(":", 1)[1] for n, v in given if n == "w" and ":" in v}
+    hosts, from_files = [], []
+    for name, value in given:
         if name == "u":
             hosts.append(value.split("://", 1)[-1].split("/", 1)[0])
         elif name == "H" and value.lower().startswith("host:"):
             hosts.append(value.split(":", 1)[1].strip())
         elif name == "request":
-            path = context.path(value)
-            if not os.path.isfile(path):
-                block(f"the request file {value} does not exist, so it cannot be checked")
-            with open(path, encoding="utf-8", errors="replace") as handle:
-                found = re.findall(r"(?im)^host:[ \t]*(\S+)", handle.read())
+            text = context.read(value, command, "request file")
+            found = re.findall(r"(?im)^host:[ \t]*(\S+)", text)
             if not found:
                 block(f"{value} has no Host header to check")
-            hosts += found
-            if any(k in h for k in keywords for h in found):
-                continue
-            if scope_rejects(found, context.project):
-                block(f"{value} names a host that scope.txt does not allow")
-    if any(keyword in host for keyword in keywords for host in hosts):
+            from_files += found
+    if any(keyword in host for keyword in keywords for host in hosts + from_files):
         block("fuzzing the host name can reach excluded hosts. Resolve candidate "
               "names with dnsx, filter them, then test the ones that are in scope.")
+    if scope_rejects(from_files, context.project):
+        block("the request file names a host that scope.txt does not allow")
 
 
 def check_scanner(command, context):
@@ -451,18 +490,28 @@ def check_scanner(command, context):
     if name == "katana" and not any(
             n in ("fs", "field-scope") and v == "fqdn" for n, v in given):
         block("katana needs -fs fqdn so the crawl stays on the seed host")
+    if name == "dnsx":
+        domains = [d for n, v in given if n in ("d", "domain") for d in v.split(",")]
+        if (any(os.path.exists(context.path(d)) for d in domains)
+                or scope_rejects(domains, context.project)):
+            block("dnsx -d takes in-scope domain names here, not a file: pass a "
+                  "filtered list with -l")
     if name == "ffuf":
         check_ffuf(command, context)
-    elif command.stage.piped or any("<" in op for op, _ in command.stage.redirects):
-        block(f"targets that {name} reads from a pipe or stdin cannot be checked. "
-              "Write them to a file, filter it, and pass it with -l.")
+    # Anything piped in earlier, or redirected anywhere, may end up on its stdin,
+    # through a subshell, a group or a loop.
+    elif (any(c.stage.separator == "|"
+              for c in context.commands[:context.commands.index(command)])
+          or any("<" in op for c in context.commands for op, _ in c.stage.redirects)):
+        block(f"targets that {name} could read from a pipe or stdin cannot be checked. "
+              "Write them to a file, filter it, pass it with -l and run "
+              f"{name} in a command of its own.")
 
     for flag, value in given:
-        if flag in rules["lists"] and value:
-            if name == "katana" and flag == "u" and not os.path.isfile(
-                    os.path.join(context.cwd, value)):
-                continue
-            check_list(value, context)
+        if flag in rules["lists"]:
+            if not value:
+                block(f"{name}: -{flag} needs a literal file name or URL")
+            check_list(value, command, context)
 
     other = running_scanner()
     if other:
@@ -484,25 +533,37 @@ def check_fetcher(command, context):
         block(f"{name} under xargs or parallel is unpaced; use a loop with a sleep")
     if context.loop:
         limit = read_limit(context.project)
-        pauses = [c.args[0].rstrip("s") for c in context.commands
-                  if c.name == "sleep" and c.args]
+        start = next(i for i, c in enumerate(context.commands) if "loop" in c.wrappers)
+        ends = [i for i, c in enumerate(context.commands) if c.name == "done"]
+        body = context.commands[start:ends[-1] if ends else None]
+        pauses = [c.args[0].rstrip("s") for c in body if c.name == "sleep" and c.args]
         if not any(re.fullmatch(r"\d*\.?\d+", p) and float(p) >= 1 / limit for p in pauses):
             block(f"a loop of requests needs a sleep of at least {1 / limit:g} s")
 
 
 def check_protected(found):
+    folder = ""  # where `cd` has taken the command line so far
     for command in found:
+        name, args = command.name, command.args
         targets = [t for op, t in command.stage.redirects if ">" in op]
-        plain = [a for a in command.args if not a.startswith("-")]
-        if command.name in ("rm", "mv", "tee", "truncate", "chmod", "chown", "shred"):
+        plain = [a for a in args if not a.startswith("-")]
+        if name in ("rm", "mv", "tee", "truncate", "chmod", "chown", "shred"):
             targets += plain
-        elif command.name in ("cp", "ln", "install", "rsync"):
+        elif name in ("cp", "ln", "install", "rsync"):
             targets += plain[-1:]
-        elif command.name == "sed" and any(a.startswith(("-i", "--in-place")) for a in command.args):
+        elif name == "sed" and any(re.match(r"-[A-Za-z]*i|--in-place", a) for a in args):
             targets += plain
-        if any(PROTECTED.search(t) for t in targets):
+        elif name == "find" and "-delete" in args:
+            targets += plain
+        elif name == "git" and {"checkout", "restore", "reset", "rm", "mv", "clean"} & set(args):
+            targets += plain
+        if name in ("cp", "mv", "ln", "install"):
+            targets += [v for n, v in flags(args) if n in ("t", "target-directory")]
+        if any(PROTECTED.search(os.path.normpath(os.path.join(folder, t))) for t in targets):
             block("scope.txt, rate-limit.txt, program.md and the guard settings are "
                   "the user's to change. Ask the user.")
+        if name in ("cd", "pushd") and plain:
+            folder = os.path.join(folder, plain[0])
 
 
 def check_offline(context, agent):
@@ -542,13 +603,15 @@ def main():
         name = command.name
         if name.startswith("$") and MENTIONS_TRAFFIC.search(text):
             block("call the tool by its name or path, not through a variable")
-        if name == "trufflehog" and not informational(command) and "--no-verification" not in command.args:
+        if informational(command):
+            continue
+        if name == "trufflehog" and "--no-verification" not in command.args:
             block("trufflehog needs --no-verification: verifying logs in with what it finds")
-        if name in UNSUPPORTED and not informational(command):
+        if name in UNSUPPORTED:
             block(f"this guard cannot verify the rate of {name}. Ask the user.")
-        if name in FETCHERS and not informational(command):
+        if name in FETCHERS:
             check_fetcher(command, context)
-        if name in SCANNERS and not informational(command):
+        if name in SCANNERS:
             scanners.append(command)
     if len(scanners) > 1:
         block("one scanning tool at a time: run them as separate commands")

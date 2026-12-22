@@ -22,26 +22,37 @@
     let
       inherit (nixpkgs) lib;
 
-      forAllSystems =
-        f:
-        lib.genAttrs [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ] (
-          system:
-          f (
-            import nixpkgs {
-              inherit system;
-              overlays = [ claude-code.overlays.default ];
-              # The unfree packages in the shell, by name, so nothing else
-              # unfree can come in with them.
-              config.allowUnfreePredicate =
-                pkg:
-                builtins.elem (lib.getName pkg) [
-                  "burpsuite"
-                  "claude-code"
-                  "codeql"
-                ];
-            }
-          )
-        );
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+        "aarch64-darwin"
+      ];
+
+      pkgsFor = lib.genAttrs systems (
+        system:
+        import nixpkgs {
+          inherit system;
+          overlays = [ claude-code.overlays.default ];
+          # The unfree packages in the shell, by name, so nothing else unfree
+          # can come in with them.
+          config.allowUnfreePredicate =
+            pkg:
+            builtins.elem (lib.getName pkg) [
+              "burpsuite"
+              "claude-code"
+              "codeql"
+            ];
+        }
+      );
+
+      forAllSystems = f: lib.genAttrs systems (system: f pkgsFor.${system});
+
+      # Tools nixpkgs cannot build for a system although their metadata does not
+      # say so. Anything else that fails to evaluate should fail out loud.
+      unbuildable = {
+        aarch64-linux = [ "apktool" ];
+        aarch64-darwin = [ "burpsuite" ];
+      };
 
       tools =
         pkgs: with pkgs; [
@@ -95,23 +106,29 @@
       devShells = forAllSystems (
         pkgs:
         let
-          # Not every tool is built for every system: some say so in their own
-          # metadata, others only fail once a dependency is evaluated.
-          usable = p: lib.meta.availableOn pkgs.stdenv.hostPlatform p && (builtins.tryEval p.drvPath).success;
+          inherit (pkgs.stdenv) hostPlatform;
+          usable =
+            p:
+            lib.meta.availableOn hostPlatform p
+            && !builtins.elem (lib.getName p) (unbuildable.${hostPlatform.system} or [ ]);
           split = lib.partition usable (tools pkgs);
         in
         {
           default = pkgs.mkShellNoCC {
-            packages = split.right;
+            # One folder of commands. Adding the packages themselves would put
+            # their Python dependencies on PYTHONPATH, and a second `httpx`
+            # (the library's client) on PATH.
+            packages = [
+              (pkgs.buildEnv {
+                name = "bounty-tools";
+                paths = split.right;
+                pathsToLink = [ "/bin" ];
+              })
+            ];
             SECLISTS = "${pkgs.seclists}/share/wordlists/seclists";
-            # semgrep and arjun bring the Python httpx library, whose client is
-            # also called `httpx`. Put ProjectDiscovery's first whatever the
-            # order of the list. The echo names what this system goes without,
-            # rather than leave it to be found mid-hunt.
-            shellHook = ''
-              export PATH="${pkgs.httpx}/bin:$PATH"
-            ''
-            + lib.optionalString (split.wrong != [ ]) ''
+            # Name what this system goes without, rather than leave it to be
+            # found mid-hunt.
+            shellHook = lib.optionalString (split.wrong != [ ]) ''
               echo "Not available on this system: ${lib.concatMapStringsSep " " lib.getName split.wrong}" >&2
             '';
           };

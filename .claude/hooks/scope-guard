@@ -25,15 +25,18 @@ trap 'block "internal error on line $LINENO; failing closed"' ERR
 
 command -v jq >/dev/null || block "jq is not on PATH; failing closed"
 
-project="${CLAUDE_PROJECT_DIR:-$PWD}"
+project="${CLAUDE_PROJECT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 scope_file="$project/scope.txt"
 non_target_file="$project/.claude/hooks/non-target-hosts.txt"
 
+# What may come before a tool's name. `#name` and `#set.name` are the flake
+# attributes `nix run` takes.
+edge='(^|[[:space:];&|(`/]|#([A-Za-z0-9_-]+\.)*)'
 # Fetchers may also reach the non-target hosts, to download tools; scanners
-# may not. A `#` counts as a boundary for `nix run nixpkgs#ffuf`.
-fetch_re='(^|[[:space:];&|(`/#])(curl|wget|wget2|aria2c|http|https|xh)([[:space:]]|$)'
-scanner_re='(^|[[:space:];&|(`/#])(httpx|nuclei|ffuf|katana|arjun|dalfox|sqlmap|feroxbuster|gobuster|wfuzz|nikto|nmap|masscan|naabu|nc|ncat|netcat|telnet)([[:space:]]|$)'
-runner_re='(^|[[:space:];&|(`/#])(python[0-9.]*|node|deno|bun|ruby|perl|php)([[:space:]]|$)'
+# may not.
+fetch_re="$edge"'(curl|wget|wget2|aria2c|http|https|xh)([[:space:]]|$)'
+scanner_re="$edge"'(httpx|nuclei|ffuf|katana|arjun|dnsx|dalfox|sqlmap|feroxbuster|gobuster|wfuzz|nikto|nmap|masscan|naabu|nc|ncat|netcat|telnet)([[:space:]]|$)'
+runner_re="$edge"'(python[0-9.]*|node|deno|bun|ruby|perl|php)([[:space:]]|$)'
 
 url_re='[A-Za-z][A-Za-z0-9+.-]*://[^][:space:]"'"'"'<>`|;&()]+'
 # Option values that are not destinations: an Origin or Referer URL is not
@@ -178,8 +181,25 @@ check_testing() {
   block "$2: $host is not in scope.txt. If the program's scope covers it, the user adds it there; otherwise leave it alone."
 }
 
+# True when every address from $1 to $2, as numbers, is in some in-scope entry.
+covered() {
+  local at=$1 p size low moved=1
+  while ((at <= $2 && moved)); do
+    moved=0
+    for p in "${in_scope[@]}"; do
+      [[ $p != '*' ]] || return 0
+      ip4 "${p%/*}" || continue
+      size=1
+      [[ $p != */* ]] || size=$((1 << (32 - ${p#*/})))
+      low=$((REPLY & ~(size - 1)))
+      if ((low <= at && at < low + size)); then ((at = low + size, moved = 1)); fi
+    done
+  done
+  ((at > $2))
+}
+
 # A whole IPv4 range ($1, a.b.c.d/n) as a target: no "!" entry may lie inside
-# it, and both of its ends must be in scope.
+# it, and all of it must be in scope.
 check_range() {
   ((scope_loaded)) || load_scope
   local size=$((1 << (32 - ${1#*/}))) first p
@@ -194,6 +214,9 @@ check_range() {
   check_testing "$REPLY" "$2" "$3"
   int2ip "$((first + size - 1))"
   check_testing "$REPLY" "$2" "$3"
+  # Both ends being in scope says nothing about what lies between them.
+  ((first >> 24 == 127)) || covered "$first" "$((first + size - 1))" ||
+    block "$2: part of $1 is not in scope.txt. Use the ranges it lists."
 }
 
 # $1 = a shell command, $2 = the tool that runs it.
@@ -229,6 +252,11 @@ check_command() {
   mapfile -t stages <<<"${rest//$stage_breaks/$'\n'}"
   for stage in "${stages[@]}"; do
     [[ $stage =~ $fetch_re || $stage =~ $scanner_re ]] || continue
+    # The -r of dnsx names the resolvers it asks, not a target.
+    if [[ $stage =~ $edge"dnsx"[[:space:]] &&
+      $stage =~ (^|[[:space:]])(-r|-resolver)([[:space:]]+|=)[^[:space:]]+ ]]; then
+      stage=${stage/"${BASH_REMATCH[0]}"/ }
+    fi
     read -rd '' -a toks <<<"${stage//$separators/ }" || true
     for t in "${toks[@]}"; do
       t=${t,,}
@@ -249,22 +277,33 @@ check_command() {
   done
 }
 
-# `scope-guard --filter < targets > in-scope` keeps the hosts and URLs, one per
-# line, that scope.txt allows. Anything it cannot read as a single target is
-# dropped. traffic-guard uses it to check the list files given to scanners.
+# True when the list line $1 is one target that scope.txt allows. A range gets
+# the same test as on a command line: nothing excluded inside it.
+allowed() {
+  local host
+  [[ $1 != *[[:space:]\\]* ]] || return 1
+  if [[ $1 =~ $range_re ]]; then
+    (check_range "$1" --filter 0) 2>/dev/null
+    return
+  fi
+  [[ ! ${1,,} =~ $v6range_re ]] || return 1
+  normalize "$1"
+  # A copy: matching an address against a range overwrites REPLY.
+  host=$REPLY
+  [[ $host =~ ^[a-z0-9._:-]+$ ]] && ! matches_any "$host" "${out_of_scope[@]}" &&
+    matches_any "$host" "${in_scope[@]}"
+}
+
+# `scope-guard --filter < targets > in-scope` keeps the hosts, URLs and ranges,
+# one per line, that scope.txt allows, and drops the rest. traffic-guard uses it
+# to check the list files given to scanners.
 filter_targets() {
   local line kept=0 dropped=0
-  project="${CLAUDE_PROJECT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
-  scope_file="$project/scope.txt"
-  non_target_file="$project/.claude/hooks/non-target-hosts.txt"
   load_scope
   while IFS= read -r line || [[ -n $line ]]; do
     line=${line%$'\r'}
     [[ -n $line && $line != '#'* ]] || continue
-    normalize "$line"
-    if [[ $line != *[[:space:]\\]* && $REPLY =~ ^[a-z0-9._:-]+$ ]] &&
-      ! matches_any "$REPLY" "${out_of_scope[@]}" &&
-      matches_any "$REPLY" "${in_scope[@]}"; then
+    if allowed "$line"; then
       printf '%s\n' "$line"
       kept=$((kept + 1))
     else

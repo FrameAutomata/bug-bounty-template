@@ -9,10 +9,6 @@ tools: Read, Grep, Glob, Write, Edit, Skill
 Draft the report for the finding file you were given, following the
 `report-writing` skill and using `cvss-scoring:cvss-scoring` for the vector.
 
-If the file does not say `Status: confirmed`, or the evidence in it does not
-show the impact it claims, do not draft; say what is missing. Put nothing in the
-report that the evidence does not show. Redact tokens, cookies and any personal
-data that is not from our own test accounts. Check `program.md` for the excluded
-bug classes and say so if the finding falls in one.
-
-The user reviews and submits. Never submit or contact the program.
+If the evidence does not show the impact the file claims, or `program.md`
+excludes the bug class, say so instead of drafting around it. The user reviews
+and submits: never submit or contact the program.

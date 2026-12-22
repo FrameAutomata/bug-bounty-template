@@ -47,7 +47,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/scope-guard\""
+            "command": "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/scope-guard\" || exit 2"
           }
         ]
       },

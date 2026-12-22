@@ -18,15 +18,15 @@ PATH, tell the user rather than installing another copy.
   (`.claude/hooks/traffic-guard`) reads the number from `rate-limit.txt` and
   blocks scanners without the flags, two scanners at once, unpaced `curl` and
   target lists with out-of-scope lines. It cannot see what a script sends, so
-  pace scripts yourself.
-- **Models.** The main session (Opus 5.6) plans and hunts. Delegate by agent:
-  `haiku-triage` for bulk lists and scanner output, `sonnet-recon` for recon,
-  nuclei templates and HTTP history, `sonnet-reporter` for drafts, `opus-hunter`
-  for a deep dive on one lead, and `mythos-auditor` when a lead hits a wall or
-  needs a white-box audit. The `hunt` skill has the handoffs. A block or a
-  safety refusal is not a wall: tell the user.
+  pace scripts yourself. Login, signup, password reset, AI features and anything
+  that sends mail: 1 request per second or slower.
+- **Delegation.** The `hunt` skill says which agent takes what;
+  `mythos-auditor` is for a lead that hits a wall or needs a white-box audit. A
+  block or a safety refusal is not a wall: tell the user.
 - **Accounts.** Use only the test accounts in `program.md`, created with the
   email alias the program requires.
+- **Other people's data.** If a response holds another person's data or a live
+  credential, stop, keep no copy and tell the user.
 - **Found credentials.** Never use them. Run `trufflehog` with
   `--no-verification`, since verification logs in with what it finds.
 - **Findings.** Keep them in `findings/`. Use the `validate-finding` skill

@@ -9,12 +9,14 @@ fixture="$(mktemp -d)"
 trap 'rm -rf "$fixture"' EXIT
 mkdir -p "$fixture/.claude/hooks"
 cp "$hooks/scope-guard" "$hooks/non-target-hosts.txt" "$fixture/.claude/hooks/"
-printf '*.prog.test\n!no.prog.test\n' >"$fixture/scope.txt"
+printf '%s\n' '*.prog.test' '!no.prog.test' 203.0.113.0/24 '!203.0.113.128/25' \
+  198.51.100.0/24 198.51.103.0/24 >"$fixture/scope.txt"
 printf '5\n' >"$fixture/rate-limit.txt"
 printf 'a.prog.test\nhttps://b.prog.test/x\n' >"$fixture/good.txt"
 printf 'a.prog.test\nno.prog.test\n' >"$fixture/excluded.txt"
 printf 'a.prog.test\nevil.example\n' >"$fixture/foreign.txt"
 printf 'GET / HTTP/1.1\nHost: no.prog.test\n' >"$fixture/req.txt"
+printf 'GET / HTTP/1.1\nHost: a.prog.test\n' >"$fixture/good.req"
 
 failures=0 total=0
 # expect <allow|block> <agent or -> <command>
@@ -122,18 +124,99 @@ expect block - 'nix run nixpkgs#ffuf -- -u https://evil.example/FUZZ -w w.txt -r
 expect block - 'nix run nixpkgs#httpx -- -u evil.example -rl 5 -t 5'
 expect block - 'nix run nixpkgs#curl -- -s https://evil.example/'
 expect block - 'direnv exec . httpx -u evil.example -rl 5 -t 5'
+# what a scanner reads must be what was checked
+expect block - 'cp excluded.txt good.txt && httpx -l good.txt -rl 5 -t 5'
+expect block - 'tee good.txt < excluded.txt; dnsx -l good.txt -rl 5'
+expect block - 'cp req.txt good.req && ffuf -request good.req -w w.txt -rate 5 -t 5'
+expect block - 'katana -u ~/no-such-list.txt -fs fqdn -rl 5 -c 5'
+expect block - 'printf x > new.txt; katana -u new.txt -fs fqdn -rl 5 -c 5'
+expect allow - 'mkdir -p out && httpx -l good.txt -rl 5 -t 5'
+expect allow - 'ffuf -request good.req -w w.txt -rate 5 -t 5'
+# find -exec is unwrapped like any other command
+expect block - 'find . -name x -exec timeout 5 nuclei -u https://a.prog.test \;'
+expect block - 'find . -name x -exec sh -c "nuclei -u https://a.prog.test" \;'
+# -h is --headers to xh, not help
+expect block mythos-auditor 'xh -h https://a.prog.test/'
+expect allow mythos-auditor 'nuclei -h'
+# scope through dnsx and dotted flake attributes
+expect block - 'dnsx -d evil.example -w w.txt -rl 5'
+expect block - 'nix run nixpkgs#python3Packages.httpx -- -u evil.example -rl 5 -t 5'
+# a scanner fed from a pipe or a redirect, however that is written
+expect block - $'cat excluded.txt |\n  httpx -rl 5 -t 5'
+expect block - 'cat excluded.txt |& httpx -rl 5 -t 5'
+expect block - 'cat excluded.txt | (httpx -rl 5 -t 5)'
+expect block - '(cat excluded.txt) | httpx -rl 5 -t 5'
+expect block - 'cat excluded.txt | { true; httpx -rl 5 -t 5; }'
+expect block - '(httpx -rl 5 -t 5) < excluded.txt'
+expect block - 'httpx -rl 5 -t 5 -l <(cat excluded.txt)'
+expect block - 'httpx -rl 5 -t 5 -l'
+expect allow - 'dnsx -l good.txt -rl 5 | head'
+# other ways to hand a scanner its targets or settings
+expect block - 'dnsx -d excluded.txt -w words.txt -rl 5'
+expect allow - 'dnsx -d a.prog.test -w words.txt -rl 5'
+expect block - 'ffuf -config c.toml -u https://a.prog.test/FUZZ -w w.txt -rate 5 -t 5'
+expect block - 'nuclei -config c.yaml -u https://a.prog.test -rl 5 -c 5 -etags dos'
+expect block - 'httpx -rr req.txt -rl 5 -t 5'
+# the resolver dnsx asks is not a target
+expect allow - 'dnsx -l good.txt -rl 5 -r 1.1.1.1'
+# a `<<` that starts no here-document hides nothing
+expect block - $'echo $((1<<n))\nnuclei -u https://a.prog.test'
+# the pause has to be inside the loop
+expect block - 'sleep 1; for i in $(seq 500); do curl -s https://a.prog.test/u/$i; done'
+expect block - 'for i in $(seq 500); do curl -s https://a.prog.test/u/$i; done; sleep 1'
+expect allow - 'while true; do curl -s https://a.prog.test/; sleep 1; done'
+# launched through uv
+expect block - 'uvx arjun -u https://a.prog.test/api'
+expect block - 'uv run --with arjun arjun -u https://a.prog.test/api'
+expect block mythos-auditor 'uvx --from httpie http a.prog.test'
+expect allow mythos-auditor 'uv run --no-project merge_sarif.py out'
+# more ways to write a rule file
+expect block - "sed -Ei 's/5/500/' rate-limit.txt"
+expect block - 'cd .claude/hooks && rm traffic-guard'
+expect block - 'find . -name rate-limit.txt -delete'
+expect block - 'git checkout HEAD~1 -- scope.txt'
+expect block - 'cp -t .claude/hooks x'
+expect allow - 'git checkout main'
+# a range is allowed only when all of it is in scope
+expect block - 'httpx -u 198.51.100.0/22 -rl 5 -t 5'
+expect allow - 'httpx -u 198.51.100.0/24 -rl 5 -t 5'
+# the commands the hunt skill's recon.md gives still pass
+expect allow - 'mkdir -p recon/raw recon/scoped recon/triage recon/templates'
+expect allow - 'subfinder -silent -all -d prog.test,example.io -o recon/raw/subfinder.txt'
+expect allow - 'gau --subs --o recon/raw/gau.txt prog.test'
+expect allow - 'bash .claude/hooks/scope-guard --filter < recon/raw/subfinder.txt > recon/scoped/hosts.txt'
+expect allow - 'dnsx -silent -l good.txt -rl 5 -o recon/scoped/resolved.txt'
+expect allow - 'httpx -l good.txt -rl 5 -t 5 -sc -title -td -j -o recon/raw/httpx.jsonl'
+expect allow - "jq -r '[.url, .status_code, .title, (.tech // [] | join(\",\"))] | @tsv' recon/raw/httpx.jsonl > recon/raw/httpx.tsv"
+expect allow - "grep -viE '\.(png|jpe?g|gif|svg|ico|css|woff2?)([?#]|$)' recon/raw/gau.txt | sed -E 's/=[^&#]*/=/g' | sort -u | bash .claude/hooks/scope-guard --filter > recon/scoped/urls.txt"
+expect allow - 'katana -u https://a.prog.test -fs fqdn -d 2 -rl 5 -c 5 -o recon/raw/katana.txt'
+expect allow - 'nuclei -u https://a.prog.test -t recon/templates/check.yaml -rl 5 -c 5 -etags dos,fuzz,intrusive,bruteforce,default-login -ni -duc'
+expect allow - 'arjun -u https://a.prog.test/api/thing --rate-limit 5 -t 1 --stable'
 # things that only mention a tool
 expect allow - 'command -v nuclei httpx ffuf'
 expect allow - 'grep -c . nuclei-output.txt'
 expect allow - $'cat > notes.md <<\'EOF\'\nnuclei -u https://a.prog.test\nEOF'
 expect allow - 'echo "run nuclei later; curl too"  # ffuf'
 
+# every tool traffic-guard rates or refuses, scope-guard checks too
+for tool in $(python3 -I -c 'import runpy, sys
+g = runpy.run_path(sys.argv[1])
+print(*sorted(set(g["SCANNERS"]) | g["UNSUPPORTED"] | g["FETCHERS"]))' "$hooks/traffic-guard"); do
+  total=$((total + 1))
+  json=$(jq -n --arg c "$tool evil.example" '{tool_name:"Bash",tool_input:{command:$c}}')
+  if CLAUDE_PROJECT_DIR="$fixture" bash "$hooks/scope-guard" <<<"$json" >/dev/null 2>&1; then
+    failures=$((failures + 1))
+    printf 'FAIL scope-guard does not check %s\n' "$tool"
+  fi
+done
+
 # the list filter itself
 kept=$(printf '%s\n' a.prog.test no.prog.test evil.example 'https://no.prog.test@a.prog.test/' \
-  'https://a.prog.test@evil.example/' 'a.prog.test,evil.example' '127.0.0.1' |
+  'https://a.prog.test@evil.example/' 'a.prog.test,evil.example' '127.0.0.1' \
+  203.0.113.0/24 203.0.113.0/25 203.0.113.200 2001:db8::/32 198.51.100.0/22 198.51.103.7 |
   CLAUDE_PROJECT_DIR="$fixture" bash "$hooks/scope-guard" --filter 2>/dev/null | tr '\n' ' ')
 total=$((total + 1))
-if [[ $kept != 'a.prog.test https://no.prog.test@a.prog.test/ ' ]]; then
+if [[ $kept != 'a.prog.test https://no.prog.test@a.prog.test/ 203.0.113.0/25 198.51.103.7 ' ]]; then
   failures=$((failures + 1))
   printf 'FAIL scope filter kept: %s\n' "$kept"
 fi
