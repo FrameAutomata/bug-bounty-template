@@ -376,7 +376,7 @@ case $tool in
   # Browsing is checked like WebFetch. Every string in the call is searched,
   # so a URL inside JavaScript the browser runs counts too. firefox-b, firefox-c
   # and so on are further browsers, one per test account.
-  mcp__playwright__* | mcp__firefox__* | mcp__firefox-*__*)
+  mcp__playwright__* | mcp__firefox__* | mcp__firefox-*__* | mcp__chromium__* | mcp__chromium-*__*)
     mapfile -t urls < <(jq -r '.tool_input | .. | strings' <<<"$input" | grep -oE "$url_re" || true)
     for u in "${urls[@]}"; do
       check_excluded "$u" "$tool"

@@ -121,22 +121,26 @@ live traffic from them.
 
 `tools/browsers.py` gives Claude a Firefox for each test account, so it can click
 through the site itself, compare what two accounts see, and read the traffic in
-Burp. It needs Firefox or Firefox Developer Edition (`--firefox PATH` for another
-one) and Burp's "MCP Server" extension from the BApp store, installed once.
+Burp. A Chromium for account A shows whether a bug works in that engine too. It
+needs Firefox or Firefox Developer Edition (`--firefox PATH` for another one) and
+Burp's "MCP Server" extension from the BApp store, installed once. Chromium comes
+from this flake's nixpkgs, about 1.7 GB unpacked; `--no-chromium` leaves it out.
 
 In the program folder, inside `nix develop`, with `scope.txt` filled in:
 
 ```bash
-tools/browsers.py setup          # three accounts; --accounts 2 for fewer
+tools/browsers.py setup          # three accounts and Chromium;
+                                 # --accounts 2 for fewer
 tools/browsers.py burp           # Burp with this program's scope and ports;
                                  # it prints three things to do in the window
 tools/browsers.py setup          # again, so that the browsers trust Burp
 tools/browsers.py start --by-hand
 ```
 
-Sign up or sign in to one test account per window yourself. Sites can tell when a
-browser is under remote control, so do sign-ups and CAPTCHAs in this mode. Then
-close the windows, reopen them for Claude, and restart Claude:
+Sign up or sign in to one test account per window yourself, and to account A again
+in Chromium. Sites can tell when a browser is under remote control, so do sign-ups
+and CAPTCHAs in this mode. Then close the windows, reopen them for Claude, and
+restart Claude:
 
 ```bash
 tools/browsers.py start
@@ -148,6 +152,7 @@ claude
 | A | `firefox` | green |
 | B | `firefox-b` | orange |
 | C | `firefox-c` | red |
+| A, in Chromium | `chromium` | green |
 
 After a reboot: `burp`, then `start`. `status` shows what is running.
 
@@ -167,10 +172,13 @@ return.
   typed into them, Claude can read any open tab, and both end up in local logs.
 - The profiles stay signed in. They are in `~/.local/share/bug-bounty/<folder>/`,
   outside the project. When you are done with a program, delete that folder and
-  run `claude mcp remove NAME` in the program folder for `burp` and each
-  `firefox` server: the next program gets the same ports.
+  run `claude mcp remove NAME` in the program folder for `burp`, `chromium` and
+  each `firefox` server: the next program gets the same ports.
 - The scope guard stops browser calls that name a `!` host. It does not stop
   other hosts missing from `scope.txt`, or a link or redirect that leads to one.
+- In Chromium, links and redirects to a `!` host are blocked too, from Claude's first
+  call on: not while you browse by hand, and not in tabs that reopen at the start.
+  A `!` address range is not blocked. Run `setup` again after changing a `!` line.
 - Burp Community keeps no project, so its history and MCP settings are gone when
   it closes. Loading the scope is what `browsers.py burp` is for.
 - Burp Community throttles Intruder and has no Collaborator; `interactsh-client`
@@ -202,8 +210,8 @@ page, then, in the program folder:
 Its "Secure Only" option rejects plain `http`. Keep port 8282 on localhost.
 
 The hooks and permission rules expect the server names `zap`, `burp`,
-`playwright`, `firefox` and `firefox-<name>`, where the name has only letters,
-digits and hyphens; a browser server under another name is not checked.
+`playwright`, `firefox`, `chromium`, `firefox-<name>` and `chromium-<name>`; a
+browser server under another name is not checked.
 
 ## Skills
 

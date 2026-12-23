@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Test browsers for one program: a Firefox per test account, all behind Burp,
-each one visible to Claude through its own MCP server.
+"""Test browsers for one program: a Firefox per test account and one Chromium for
+account A, all behind Burp, each one visible to Claude through its own MCP server.
 
-  tools/browsers.py setup [--accounts 3] [--burp N] [--firefox PATH]
+  tools/browsers.py setup [--accounts 3] [--no-chromium] [--burp N] [--firefox PATH]
   tools/browsers.py burp                    start this program's Burp
-  tools/browsers.py start [a b c]           open browsers that Claude can drive
+  tools/browsers.py start [a b c chromium]  open browsers that Claude can drive
   tools/browsers.py start --by-hand [a]     open one that it cannot (sign-ups)
   tools/browsers.py status
 
@@ -14,13 +14,16 @@ Every program gets ports of its own, so several can be worked on at once:
   Burp MCP       9876 + N
   Firefox        2828, 2829, ... one per account, never shared, and the
                  same plus 10000 for remote debugging
+  Chromium       9322, 9323, ... one per program
 
 Profiles hold live sessions, so they are kept outside the project folder, under
 ~/.local/share/bug-bounty/<folder name>/.
 """
 
 import argparse
+import base64
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -37,12 +40,30 @@ BASE = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "
 DATA = BASE / ROOT.name
 CONFIG = DATA / "config.json"
 BURP_FILE = DATA / "burp-project.json"
+BURP_KEY = DATA / "burp-key.txt"
 
 FIREFOX_MCP = "@mozilla/firefox-mcp@0.11.2"
 # Its "slim" preset, plus what answers an alert() or confirm()
 FIREFOX_TOOLS = "pages,snapshot,input,screenshot,utilities"
+CHROMIUM_MCP = "chrome-devtools-mcp@1.17.0"
+# As close to that as it gets: no scripts, and Burp has the traffic
+CHROMIUM_MCP_FLAGS = (
+    "--no-javascript-evaluation", "--no-category-performance", "--no-category-memory",
+    "--no-category-network", "--no-usage-statistics", "--no-performance-crux",
+    # Reading a console message would fetch these, maybe not through Burp
+    "--no-source-maps")
+CHROMIUM_FLAGS = (
+    # Without this, sign-ins held in session cookies are lost
+    "--restore-last-session",
+    # Nothing past the proxy, and few background requests
+    "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--disable-background-networking", "--disable-component-update", "--disable-sync",
+    "--disable-domain-reliability", "--no-pings",
+    # Quiet start
+    "--no-first-run", "--no-default-browser-check")
 CERT_NAME = "Burp CA"
-PROXY, BURP_MCP, MARIONETTE = 8080, 9876, 2828
+# Not Chrome's usual 9222, where Claude could end up in an everyday browser
+PROXY, BURP_MCP, MARIONETTE, DEVTOOLS = 8080, 9876, 2828, 9322
 # One account per letter, each with a toolbar colour so nobody mixes the windows up
 COLOURS = {"a": "#2e7d32", "b": "#b26a00", "c": "#a52727", "d": "#1565c0", "e": "#6a1b9a"}
 
@@ -90,18 +111,30 @@ def burp_ports(number):
     return PROXY + number, BURP_MCP + number
 
 
-def profile_dir(letter):
-    return DATA / f"firefox-{letter}"
+def browsers(config):
+    """The control port of each browser, by the name `start` takes: an account's
+    letter for its Firefox, or `chromium`."""
+    chromium = config.get("chromium")
+    return config["accounts"] | ({"chromium": chromium} if chromium else {})
 
 
-def server_name(letter):
-    return "firefox" if letter == "a" else f"firefox-{letter}"
+def profile_dir(name):
+    return DATA / (name if name == "chromium" else f"firefox-{name}")
+
+
+def server_name(name):
+    return {"a": "firefox", "chromium": "chromium"}.get(name, f"firefox-{name}")
 
 
 def listening(port):
     with socket.socket() as s:
         s.settimeout(1)
         return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def free_port(first, taken):
+    return next(p for p in range(first, first + 500) if p not in taken
+                and not listening(p) and not listening(p + 10000))
 
 
 def pref(profile, name):
@@ -115,10 +148,10 @@ def pref(profile, name):
 
 
 def others():
-    """Ports other programs use: (programs by proxy port, marionette ports).
+    """Ports other programs use: (programs by proxy port, control ports).
 
     Profiles are read as well as config.json, since ones made by hand have none."""
-    proxies, marionettes = {}, set()
+    proxies, controls = {}, set()
     for profile in BASE.glob("*/firefox-*"):
         if profile.parent == DATA:
             continue
@@ -127,13 +160,13 @@ def others():
             proxies.setdefault(proxy, set()).add(profile.parent.name)
         marionette = pref(profile, "marionette.port")
         if marionette:
-            marionettes.add(marionette)
+            controls.add(marionette)
     for config in BASE.glob("*/config.json"):
         if config.parent != DATA:
             saved = json.loads(config.read_text())
             proxies.setdefault(PROXY + saved["burp"], set()).add(config.parent.name)
-            marionettes.update(saved["accounts"].values())
-    return proxies, marionettes
+            controls.update(browsers(saved).values())
+    return proxies, controls
 
 
 def free_burp(proxies):
@@ -157,16 +190,21 @@ def load_config(moving=False):
     return config
 
 
-def burp_scope():
-    """scope.txt as Burp's include and exclude lists. scope-guard reads the file, so
-    that Burp and the guard cannot disagree about it."""
+def scope_entries():
+    """The hosts and ranges in scope.txt, "!" before the excluded ones. scope-guard
+    reads the file, so that nothing here can disagree with the guard about it."""
     guard = subprocess.run(
         ["bash", str(ROOT / ".claude/hooks/scope-guard"), "--list"], text=True,
         capture_output=True, env={**os.environ, "CLAUDE_PROJECT_DIR": str(ROOT)})
     if guard.returncode != 0:
         die(guard.stderr.strip())
+    return guard.stdout.split()
+
+
+def burp_scope():
+    """scope.txt as Burp's include and exclude lists."""
     include, exclude = [], []
-    for entry in guard.stdout.split():
+    for entry in scope_entries():
         rules = exclude if entry.startswith("!") else include
         host = entry.removeprefix("!")
         if host == "*":
@@ -180,6 +218,16 @@ def burp_scope():
     if not include:
         die("scope.txt has no in-scope hosts yet; fill it in first")
     return include, exclude
+
+
+def blocked_patterns():
+    """The excluded hosts as URL patterns, which cannot express an address range."""
+    hosts = [e[1:] for e in scope_entries() if e.startswith("!") and "/" not in e]
+    # `host.` is the same host, but not to a pattern. A bare colon in an IPv6 address
+    # would start a named group.
+    names = [h + "{.}?" for h in hosts if ":" not in h]
+    addresses = [f"[{h}]".replace(":", r"\:") for h in hosts if ":" in h]
+    return [f"*://{h}:*/*" for h in names + addresses]
 
 
 def write_burp_file(proxy, scope, shared):
@@ -212,14 +260,16 @@ def nix_shell(*packages):
 
 
 def trust_burp(profiles, proxy):
-    """Make each profile accept the certificate of the Burp on `proxy`."""
+    """Make each Firefox profile accept the certificate of the Burp on `proxy`, and
+    save the hash of its key for Chromium, whose certificates are not per profile."""
     direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     cert = direct.open(f"http://127.0.0.1:{proxy}/cert", timeout=10).read()
     if not cert.startswith(b"\x30\x82"):
         die(f"what listens on port {proxy} did not return a Burp certificate")
-    certutil = subprocess.run(
-        [*nix_shell("nssTools"), "sh", "-c", "command -v certutil"],
-        stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
+    certutil, openssl = subprocess.run(
+        [*nix_shell("nssTools", "openssl"), "sh", "-c",
+         "command -v certutil && command -v openssl"],
+        stdout=subprocess.PIPE, text=True, check=True).stdout.split()
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "burp.der"
         path.write_bytes(cert)
@@ -232,14 +282,21 @@ def trust_burp(profiles, proxy):
                            stderr=subprocess.DEVNULL)
             subprocess.run([certutil, "-A", *db, "-n", CERT_NAME, "-t", "C,,",
                             "-i", str(path)], check=True)
+        pem = subprocess.run([openssl, "x509", "-inform", "der", "-in", str(path), "-noout",
+                              "-pubkey"], stdout=subprocess.PIPE, text=True, check=True).stdout
+    key = base64.b64decode("".join(pem.splitlines()[1:-1]))
+    BURP_KEY.write_text(base64.b64encode(hashlib.sha256(key).digest()).decode() + "\n")
+
+
+def unregister(name):
+    subprocess.run(["claude", "mcp", "remove", "--scope", "local", name], cwd=ROOT,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def register(name, transport, *target):
     """(Re)register an MCP server for this folder only, where the guards run."""
-    claude = ["claude", "mcp"]
-    subprocess.run([*claude, "remove", "--scope", "local", name], cwd=ROOT,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run([*claude, "add", "--scope", "local", "--transport", transport,
+    unregister(name)
+    subprocess.run(["claude", "mcp", "add", "--scope", "local", "--transport", transport,
                     name, *target], cwd=ROOT, stdout=subprocess.DEVNULL, check=True)
 
 
@@ -275,13 +332,15 @@ def setup(args):
     accounts = dict(old.get("accounts", {}))
     for letter in list(COLOURS)[:args.accounts or len(accounts) or 3]:
         if letter not in accounts:
-            accounts[letter] = next(
-                p for p in range(MARIONETTE, MARIONETTE + 500)
-                if p not in taken and p not in accounts.values()
-                and not listening(p) and not listening(p + 10000))
-    CONFIG.write_text(json.dumps({"project": str(ROOT), "burp": number,
-                                  "firefox": firefox, "accounts": accounts},
-                                 indent=2) + "\n")
+            accounts[letter] = free_port(MARIONETTE, taken | set(accounts.values()))
+    # nixpkgs has no Chromium for macOS.
+    wanted = args.chromium
+    if wanted is None:
+        wanted = old.get("chromium", sys.platform == "linux")
+    chromium = (old.get("chromium") or free_port(DEVTOOLS, taken)) if wanted else None
+    config = {"project": str(ROOT), "burp": number, "firefox": firefox,
+              "accounts": accounts, "chromium": chromium}
+    CONFIG.write_text(json.dumps(config, indent=2) + "\n")
     write_burp_file(proxy, scope, proxy in proxies)
 
     for letter, port in accounts.items():
@@ -301,6 +360,23 @@ def setup(args):
         register(server_name(letter), "stdio", "--", *npx, "--prefer-offline", FIREFOX_MCP,
                  "--connect-existing", "--marionette-port", str(port),
                  "--tools", FIREFOX_TOOLS)
+    if chromium:
+        # No connections ahead of a click, not even to a host that is then blocked.
+        # Only in a new profile: Chromium keeps its own settings in this file.
+        settings = profile_dir("chromium") / "Default/Preferences"
+        if not settings.exists():
+            settings.parent.mkdir(parents=True, exist_ok=True)
+            settings.write_text(json.dumps({"net": {"network_prediction_options": 2}}))
+        subprocess.run([*nix_shell("chromium"), "chromium", "--version"],
+                       stdout=subprocess.DEVNULL, check=True)
+        subprocess.run([*npx, CHROMIUM_MCP, "--version"], stdout=subprocess.DEVNULL,
+                       check=True)
+        register("chromium", "stdio", "-e", "CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS=1", "--",
+                 *npx, "--prefer-offline", CHROMIUM_MCP,
+                 "--browser-url", f"http://127.0.0.1:{chromium}", *CHROMIUM_MCP_FLAGS,
+                 *(f"--blocked-url-pattern={p}" for p in blocked_patterns()))
+    else:
+        unregister("chromium")
 
     print(f"Profiles and Burp settings are in {DATA}")
     print(f"This program's Burp: proxy on port {proxy}, MCP server on port {burp_mcp}")
@@ -347,56 +423,82 @@ def launch(command):
                    stderr=subprocess.DEVNULL, start_new_session=True, check=True)
 
 
-def running(profile):
-    """True while a Firefox has the profile open. It holds a lock on this file; its
-    `lock` link says nothing, since that stays behind when it closes."""
+def running(name):
+    """True while a browser has the profile open: Chromium then answers on a socket,
+    Firefox holds a lock on a file. Their lock links can outlive them."""
+    profile = profile_dir(name)
     try:
+        if name == "chromium":
+            with socket.socket(socket.AF_UNIX) as s:
+                s.settimeout(1)
+                s.connect(os.readlink(profile / "SingletonSocket"))
+            return True
         with open(profile / ".parentlock", "r+") as lock:
             fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except FileNotFoundError:
+    except (FileNotFoundError, ConnectionRefusedError):
         return False
     except OSError:
         return True
     return False
 
 
-def state(letter, port):
-    if not running(profile_dir(letter)):
+def state(name, port):
+    if not running(name):
         return "closed"
     return "open for Claude" if listening(port) else "open by hand"
 
 
+def firefox_command(config, name, port, by_hand):
+    control = ["--marionette", "--remote-debugging-port", str(port + 10000)]
+    return [config["firefox"], "--no-remote", "--profile", str(profile_dir(name)),
+            *([] if by_hand else control)]
+
+
+def chromium_command(config, name, port, by_hand):
+    proxy, _ = burp_ports(config["burp"])
+    red_green_blue = ",".join(map(str, bytes.fromhex(COLOURS["a"][1:])))
+    return [*nix_shell("chromium"), "chromium", f"--user-data-dir={profile_dir(name)}",
+            f"--proxy-server=http://127.0.0.1:{proxy}",
+            f"--ignore-certificate-errors-spki-list={BURP_KEY.read_text().strip()}",
+            f"--install-autogenerated-theme={red_green_blue}", *CHROMIUM_FLAGS,
+            *([] if by_hand else [f"--remote-debugging-port={port}"])]
+
+
 def start(args):
     config = load_config()
-    letters = args.accounts or list(config["accounts"])
-    unknown = set(letters) - set(config["accounts"])
+    ports = browsers(config)
+    names = args.browsers or list(ports)
+    unknown = set(names) - set(ports)
     if unknown:
-        die(f"no such account: {', '.join(sorted(unknown))}")
+        die(f"no such browser: {', '.join(sorted(unknown))}")
     proxy, _ = burp_ports(config["burp"])
     if not listening(proxy):
         die(f"Burp is not listening on port {proxy}, so no page would load; "
             "run `tools/browsers.py burp` first")
-    for letter in letters:
-        port = config["accounts"][letter]
-        now = state(letter, port)
+    if not BURP_KEY.exists():
+        die("the browsers do not trust Burp yet; run `tools/browsers.py setup` again")
+    for name in names:
+        port = ports[name]
+        now = state(name, port)
         if now != "closed":
-            print(f"{letter}: already {now}; close the window to change that")
+            print(f"{name}: already {now}; close the window to change that")
             continue
-        command = [config["firefox"], "--no-remote", "--profile", str(profile_dir(letter))]
-        if not args.by_hand:
-            command += ["--marionette", "--remote-debugging-port", str(port + 10000)]
-        launch(command)
-        print(f"{letter}: opened" + (" by hand" if args.by_hand else
-                                     f" for Claude as `{server_name(letter)}`"))
+        if not args.by_hand and listening(port):
+            die(f"{name}: another program uses port {port}, and Claude would "
+                "control that one instead; close it first")
+        command = chromium_command if name == "chromium" else firefox_command
+        launch(command(config, name, port, args.by_hand))
+        print(f"{name}: opened" + (" by hand" if args.by_hand else
+                                   f" for Claude as `{server_name(name)}`"))
 
 
 def status(_args):
     config = load_config()
     for what, port in zip(("Burp proxy", "Burp MCP"), burp_ports(config["burp"])):
         print(f"{what:11} port {port:<6} {'up' if listening(port) else 'DOWN'}")
-    for letter, port in config["accounts"].items():
-        print(f"account {letter.upper()}   port {port:<6} {state(letter, port)} "
-              f"({server_name(letter)})")
+    for name, port in browsers(config).items():
+        what = "Chromium" if name == "chromium" else f"account {name.upper()}"
+        print(f"{what:11} port {port:<6} {state(name, port)} ({server_name(name)})")
 
 
 def main():
@@ -407,13 +509,16 @@ def main():
     p.add_argument("--accounts", type=int, metavar="COUNT",
                    choices=range(1, len(COLOURS) + 1),
                    help="how many test accounts (3, or as many as last time)")
+    p.add_argument("--chromium", action=argparse.BooleanOptionalAction,
+                   help="with or without Chromium (with, or as last time)")
     p.add_argument("--burp", type=int, choices=range(100), metavar="N",
                    help="use Burp number N instead of the first free one")
     p.add_argument("--firefox", metavar="PATH")
     p.set_defaults(run=setup)
     commands.add_parser("burp", help="start this program's Burp").set_defaults(run=burp)
     p = commands.add_parser("start", help="open the browsers")
-    p.add_argument("accounts", nargs="*", metavar="account")
+    p.add_argument("browsers", nargs="*", metavar="browser",
+                   help="an account's letter, or chromium (default: all)")
     p.add_argument("--by-hand", action="store_true",
                    help="without remote control, for sign-ups and CAPTCHAs")
     p.set_defaults(run=start)

@@ -224,7 +224,7 @@ browse() {
     printf 'FAIL want=%s got=%s: %s %s\n' "$want" "$got" "$tool" "$input"
   fi
 }
-for server in playwright firefox firefox-b firefox-c; do
+for server in playwright firefox firefox-b firefox-acct_c chromium chromium-b; do
   browse allow "mcp__${server}__navigate_page" '{"url":"https://a.prog.test/x"}'
   browse block "mcp__${server}__navigate_page" '{"url":"https://no.prog.test/x"}'
   browse block "mcp__${server}__new_page" '{"url":"https://no.prog.test/"}'
