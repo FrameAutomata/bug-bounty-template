@@ -25,6 +25,15 @@ PATH, tell the user rather than installing another copy.
   block or a safety refusal is not a wall: tell the user.
 - **Accounts.** Use only the test accounts in `program.md`, created with the
   email alias the program requires.
+- **Browsers.** If `tools/browsers.py status` shows them, `firefox` is account A,
+  `firefox-b` is B and `firefox-c` is C, all sending through this program's Burp.
+  Look at the site yourself instead of asking the user to describe it. One agent
+  drives all of them. If a first call says the connection was closed, try once
+  more. The scope guard only stops `!` hosts here: check where a link leads
+  before clicking it, and pace the clicks. The user does sign-ups, CAPTCHAs and
+  anything on `about:logins`. Files and tokens a browser saves
+  (`~/.firefox-mcp/output/`) are shared by all sessions on this machine: use only
+  your own and delete them after reading.
 - **Other people's data.** If a response holds another person's data or a live
   credential, stop, keep no copy and tell the user.
 - **Found credentials.** Never use them. Run `trufflehog` with

@@ -210,6 +210,40 @@ print(*sorted(set(g["SCANNERS"]) | g["UNSUPPORTED"] | g["FETCHERS"]))' "$hooks/t
   fi
 done
 
+# Browser calls: "!" hosts are blocked in every browser, one per test account.
+# The hook setting has to match the server's name too, or the guard never runs.
+matcher=$(jq -r '.hooks.PreToolUse[] | select(.hooks[].command | contains("scope-guard")) | .matcher' \
+  "$hooks/../settings.json")
+browse() {
+  local want=$1 tool=$2 input=$3 got=allow
+  total=$((total + 1))
+  json=$(jq -n --arg t "$tool" --argjson i "$input" '{tool_name:$t,tool_input:$i}')
+  CLAUDE_PROJECT_DIR="$fixture" bash "$hooks/scope-guard" <<<"$json" >/dev/null 2>&1 || got=block
+  if [[ $got != "$want" ]]; then
+    failures=$((failures + 1))
+    printf 'FAIL want=%s got=%s: %s %s\n' "$want" "$got" "$tool" "$input"
+  fi
+}
+for server in playwright firefox firefox-b firefox-c; do
+  browse allow "mcp__${server}__navigate_page" '{"url":"https://a.prog.test/x"}'
+  browse block "mcp__${server}__navigate_page" '{"url":"https://no.prog.test/x"}'
+  browse block "mcp__${server}__new_page" '{"url":"https://no.prog.test/"}'
+  browse block "mcp__${server}__evaluate_script" '{"function":"() => fetch(\"https://no.prog.test/\")"}'
+  for url in https:no.prog.test/ //no.prog.test/ https:///no.prog.test/ '\\no.prog.test/' \
+    'https:\\no.prog.test/' 'https://no.prog\.test/' $'https://no.pr\tog.test/' 'HTTPS:/no.prog.test'; do
+    browse block "mcp__${server}__navigate_page" "$(jq -n --arg u "$url" '{url:$u}')"
+  done
+  for url in about:blank 'http://a.prog.test:8443/x?a=(1)&b=<b>#c' https://a.prog.test /path; do
+    browse allow "mcp__${server}__navigate_page" "$(jq -n --arg u "$url" '{url:$u}')"
+  done
+  total=$((total + 1))
+  # An empty pattern would match everything.
+  if [[ -z $matcher || ! mcp__${server}__navigate_page =~ $matcher ]]; then
+    failures=$((failures + 1))
+    printf 'FAIL settings.json does not send %s to scope-guard\n' "$server"
+  fi
+done
+
 # the list filter itself
 kept=$(printf '%s\n' a.prog.test no.prog.test evil.example 'https://no.prog.test@a.prog.test/' \
   'https://a.prog.test@evil.example/' 'a.prog.test,evil.example' '127.0.0.1' \
@@ -219,6 +253,16 @@ total=$((total + 1))
 if [[ $kept != 'a.prog.test https://no.prog.test@a.prog.test/ 203.0.113.0/25 198.51.103.7 ' ]]; then
   failures=$((failures + 1))
   printf 'FAIL scope filter kept: %s\n' "$kept"
+fi
+
+# scope.txt as Burp gets it
+printf '%s\n' 'https://A.prog.test:8443/x?u=https://evil.example/' '*.prog.test # note' \
+  2001:db8::1 '!no.prog.test' '!203.0.113.128/25' >"$fixture/scope.txt"
+listed=$(CLAUDE_PROJECT_DIR="$fixture" bash "$hooks/scope-guard" --list 2>/dev/null | tr '\n' ' ')
+total=$((total + 1))
+if [[ $listed != 'a.prog.test *.prog.test 2001:db8::1 !no.prog.test !203.0.113.128/25 ' ]]; then
+  failures=$((failures + 1))
+  printf 'FAIL scope list: %s\n' "$listed"
 fi
 
 printf '%d checks, %d failed\n' "$total" "$failures"

@@ -184,7 +184,7 @@
               ];
             }
             ''
-              bash ${./.claude/hooks}/test-guards.sh
+              bash ${./.claude}/hooks/test-guards.sh
               touch $out
             '';
       });

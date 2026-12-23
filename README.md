@@ -117,25 +117,93 @@ Test them with `bash .claude/hooks/test-guards.sh`, or `nix flake check`. OpenCo
 and other agents that do not run Claude Code hooks are unguarded: do not send
 live traffic from them.
 
-## Proxy and browser MCP servers (optional)
+## Test browsers and Burp (optional)
 
-The agents work without these. The hooks and permission rules expect the server
-names `zap`, `burp`, `playwright` and `firefox`; a browser server under another
-name is not checked.
+`tools/browsers.py` gives Claude a Firefox for each test account, so it can click
+through the site itself, compare what two accounts see, and read the traffic in
+Burp. It needs Firefox or Firefox Developer Edition (`--firefox PATH` for another
+one) and Burp's "MCP Server" extension from the BApp store, installed once.
 
-- **Burp**: install the "MCP Server" extension from the BApp store, then
+In the program folder, inside `nix develop`, with `scope.txt` filled in:
 
-      claude mcp add --scope user --transport http burp http://127.0.0.1:9876/mcp
+```bash
+tools/browsers.py setup          # three accounts; --accounts 2 for fewer
+tools/browsers.py burp           # Burp with this program's scope and ports;
+                                 # it prints three things to do in the window
+tools/browsers.py setup          # again, so that the browsers trust Burp
+tools/browsers.py start --by-hand
+```
 
-- **ZAP**: install "MCP Integration" from the ZAP Marketplace, take the key from
-  its options page, then
+Sign up or sign in to one test account per window yourself. Sites can tell when a
+browser is under remote control, so do sign-ups and CAPTCHAs in this mode. Then
+close the windows, reopen them for Claude, and restart Claude:
 
-      claude mcp add --scope user --transport http zap https://localhost:8282 --header "Authorization: <key>"
+```bash
+tools/browsers.py start
+claude
+```
 
-  Its "Secure Only" option rejects plain `http`. Keep port 8282 on localhost.
+| Account | MCP server | Toolbar |
+|---|---|---|
+| A | `firefox` | green |
+| B | `firefox-b` | orange |
+| C | `firefox-c` | red |
 
-Burp Community throttles Intruder and has no Collaborator; `interactsh-client`
-covers out-of-band checks.
+After a reboot: `burp`, then `start`. `status` shows what is running.
+
+Burp asks before Claude reads its history or sends a request. If Claude is to work
+while you are away, tick "Always allow HTTP history access" in the MCP tab and list
+the program's hosts under "Auto-Approved HTTP Targets", or it waits for a click.
+Leave "Enable tools that can edit your config" off.
+
+The `ask` list in `.claude/settings.json` waits for a click too, even in auto mode,
+and one waiting prompt can stop the whole session until you are back. It covers
+nuclei, ffuf, katana, arjun, trufflehog, ZAP scans, Burp Intruder and settings, and
+edits to `scope.txt`, `rate-limit.txt`, `program.md` and `.claude/`. Before you leave,
+have Claude run what it needs from that list, and tell it to skip the rest until you
+return.
+
+- Use new passwords and nothing personal in these browsers. Burp records what is
+  typed into them, Claude can read any open tab, and both end up in local logs.
+- The profiles stay signed in. They are in `~/.local/share/bug-bounty/<folder>/`,
+  outside the project. When you are done with a program, delete that folder and
+  run `claude mcp remove NAME` in the program folder for `burp` and each
+  `firefox` server: the next program gets the same ports.
+- The scope guard stops browser calls that name a `!` host. It does not stop
+  other hosts missing from `scope.txt`, or a link or redirect that leads to one.
+- Burp Community keeps no project, so its history and MCP settings are gone when
+  it closes. Loading the scope is what `browsers.py burp` is for.
+- Burp Community throttles Intruder and has no Collaborator; `interactsh-client`
+  covers out-of-band checks.
+
+### Several programs at once
+
+Give each program its own folder and its own Claude session. `setup` picks ports
+no other program uses, so each one gets its own browsers and its own Burp, with
+only its own scope and history. The MCP servers are registered for that folder
+alone, which is also where its guards run. Each session counts only its own
+scanners against the rate limit, so never run two sessions on the same program.
+
+When a second Burp starts, it offers to delete old temporary files. Choose Leave:
+the first Burp's history is in one of them.
+
+`setup --burp 0` shares the Burp on the standard ports (8080 and 9876) instead.
+Then every session can read every program's history, sign-ins included. If that
+Burp was already running, restart it with `burp`, or it may hide the traffic of
+the program that joined.
+
+### ZAP
+
+Install "MCP Integration" from the ZAP Marketplace, take the key from its options
+page, then, in the program folder:
+
+    claude mcp add --scope local --transport http zap https://localhost:8282 --header "Authorization: <key>"
+
+Its "Secure Only" option rejects plain `http`. Keep port 8282 on localhost.
+
+The hooks and permission rules expect the server names `zap`, `burp`,
+`playwright`, `firefox` and `firefox-<name>`, where the name has only letters,
+digits and hyphens; a browser server under another name is not checked.
 
 ## Skills
 

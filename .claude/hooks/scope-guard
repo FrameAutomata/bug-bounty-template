@@ -39,6 +39,9 @@ scanner_re="$edge"'(httpx|nuclei|ffuf|katana|arjun|dnsx|dalfox|sqlmap|feroxbuste
 runner_re="$edge"'(python[0-9.]*|node|deno|bun|ruby|perl|php)([[:space:]]|$)'
 
 url_re='[A-Za-z][A-Za-z0-9+.-]*://[^][:space:]"'"'"'<>`|;&()]+'
+# What a browser takes for a web address, and the one form url_re reads the same.
+web_address_re='^[[:space:]]*([Hh][Tt][Tt][Pp][Ss]?:|[/\][/\])'
+full_url_re='^[A-Za-z]+://[^][:space:]/\"'"'"'<>`|;&()]+([/?#][^[:space:]]*)?$'
 # Option values that are not destinations: an Origin or Referer URL is not
 # where the request goes. The short forms mean other things to some scanners
 # (nmap -A takes no value), so they are dropped for fetchers only.
@@ -317,6 +320,16 @@ if [[ ${1:-} == --filter ]]; then
   exit 0
 fi
 
+# `scope-guard --list` prints scope.txt as this guard reads it, one host or range
+# per line with "!" before the excluded ones. tools/browsers.py gives it to Burp.
+if [[ ${1:-} == --list ]]; then
+  load_scope
+  for entry in "${in_scope[@]}" "${out_of_scope[@]/#/!}"; do
+    printf '%s\n' "$entry"
+  done
+  exit 0
+fi
+
 input="$(cat)"
 tool="$(jq -r '.tool_name // empty' <<<"$input")"
 arg() { jq -r ".tool_input.$1 // empty" <<<"$input"; }
@@ -361,12 +374,19 @@ case $tool in
     ;;
 
   # Browsing is checked like WebFetch. Every string in the call is searched,
-  # so a URL inside JavaScript the browser runs counts too.
-  mcp__playwright__* | mcp__firefox__*)
+  # so a URL inside JavaScript the browser runs counts too. firefox-b, firefox-c
+  # and so on are further browsers, one per test account.
+  mcp__playwright__* | mcp__firefox__* | mcp__firefox-*__*)
     mapfile -t urls < <(jq -r '.tool_input | .. | strings' <<<"$input" | grep -oE "$url_re" || true)
     for u in "${urls[@]}"; do
       check_excluded "$u" "$tool"
     done
+    # A browser also takes `https:host`, `//host` and `https:///host`, in which
+    # no host was found above.
+    url="$(arg url)"
+    if [[ $url =~ $web_address_re && ! $url =~ $full_url_re ]]; then
+      block "$tool: write the address in full, as https://host/path"
+    fi
     ;;
 esac
 
