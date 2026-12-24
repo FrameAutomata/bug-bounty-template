@@ -41,6 +41,8 @@ DATA = BASE / ROOT.name
 CONFIG = DATA / "config.json"
 BURP_FILE = DATA / "burp-project.json"
 BURP_KEY = DATA / "burp-key.txt"
+# OpenCode reads this beside opencode.json; kept out of git
+OPENCODE_FILE = ROOT / ".opencode/opencode.json"
 # The required headers that Burp was last started with
 BURP_HEADERS = DATA / "burp-headers.json"
 
@@ -324,9 +326,31 @@ def trust_burp(profiles, proxy):
     BURP_KEY.write_text(base64.b64encode(hashlib.sha256(key).digest()).decode() + "\n")
 
 
+def opencode_server(transport, target):
+    """What `claude mcp add` is given, as an entry of OpenCode's `mcp`."""
+    if transport == "http":
+        return {"type": "remote", "url": target[0]}
+    split = target.index("--")
+    env = dict(v.split("=", 1) for f, v in zip(target[:split], target[1:split]) if f == "-e")
+    return {"type": "local", "command": list(target[split + 1:]), "timeout": 60_000,
+            **({"environment": env} if env else {})}
+
+
+def set_opencode(name, server):
+    """Put `server` in OpenCode's list under `name`, or take it out when None."""
+    config = json.loads(OPENCODE_FILE.read_text()) if OPENCODE_FILE.exists() else {}
+    servers = config.setdefault("mcp", {})
+    servers.pop(name, None)
+    if server:
+        servers[name] = server
+    OPENCODE_FILE.parent.mkdir(exist_ok=True)
+    OPENCODE_FILE.write_text(json.dumps(config, indent=2) + "\n")
+
+
 def unregister(name):
     subprocess.run(["claude", "mcp", "remove", "--scope", "local", name], cwd=ROOT,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    set_opencode(name, None)
 
 
 def register(name, transport, *target):
@@ -334,6 +358,7 @@ def register(name, transport, *target):
     unregister(name)
     subprocess.run(["claude", "mcp", "add", "--scope", "local", "--transport", transport,
                     name, *target], cwd=ROOT, stdout=subprocess.DEVNULL, check=True)
+    set_opencode(name, opencode_server(transport, target))
 
 
 def setup(args):
@@ -431,7 +456,7 @@ def setup(args):
     if not listening(burp_mcp):
         print(f"In Burp's MCP tab, set the server port to {burp_mcp} and switch "
               "Enabled on.")
-    print("Restart Claude in this folder so that it loads the new servers.")
+    print("Restart Claude or OpenCode in this folder so that it loads the new servers.")
 
 
 def burp(_args):

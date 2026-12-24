@@ -114,8 +114,52 @@ What they do not do:
   `.claude/settings.json` from `ask` to `deny`.
 
 Test them with `bash .claude/hooks/test-guards.sh`, or `nix flake check`. OpenCode
-and other agents that do not run Claude Code hooks are unguarded: do not send
-live traffic from them.
+runs them through a plugin (below). Other agents that do not run Claude Code hooks
+are unguarded: do not send live traffic from them.
+
+## OpenCode, with free models
+
+The same skills, agents and guards work in [OpenCode](https://opencode.ai), on the
+free models of its Zen service. OpenCode is not in the dev shell: install it, then
+run `opencode` in the program folder, inside `nix develop`. Tested with 1.19.3.
+
+| Agent | In Claude Code | In OpenCode |
+|---|---|---|
+| main session, `opus-hunter` | Opus 5.6 | DeepSeek V4.1 Flash, max |
+| `mythos-auditor` | Mythos 5.2 | DeepSeek V4.1 Flash, max |
+| `sonnet-recon`, `sonnet-reporter` | Sonnet 5.6 | DeepSeek V4.1 Flash, high |
+| `haiku-triage` | Haiku 5.5 | MiMo V2.6 Flash |
+
+**These are not equals.** On the Artificial Analysis Intelligence Index (December
+2026) DeepSeek V4.1 Flash scores 40 at max, between Haiku 5.5 at max (34) and
+Sonnet 5.6 at low effort (46). Opus 5.6 scores 65. Expect more missed bugs and
+more false leads, and validate every finding with care. The agents keep their
+names, so the `hunt` skill reads the same.
+
+**Your data.** A hunt sends the model scope, findings, traffic and test-account
+tokens. `opencode.json` allows only three models, for which OpenCode states zero
+retention and no training: the two above and `hy4-flash-free`. Several other free
+models keep or train on what you send, so check [the Zen page](https://opencode.ai/docs/zen/)
+before adding one, and again now and then: free offers end and terms change. Some
+programs forbid sending their data to third-party AI at all.
+
+How it works:
+
+- `.opencode/plugins/guards.js` runs both guard scripts before every tool call,
+  subagents' included, and builds the permissions and agents from `.claude/`.
+- `opencode.json` denies everything but reading, and the plugin opens it up. If
+  the plugin does not load, nothing can be run or sent.
+- What waits for a click in Claude Code waits here too, and so does any command or
+  MCP tool that `.claude/settings.json` does not allow. There is no auto mode:
+  never use `--auto`, which approves all of it.
+- `.opencode/models.json` sets each agent's model.
+- `tools/browsers.py setup` writes the browser and Burp servers to
+  `.opencode/opencode.json`. Add ZAP there by hand, under `mcp`, with the name
+  `zap`.
+
+What is missing: the skills' `Workflow` scripts and slash commands, such as
+`/insecure-defaults:audit`, and their own helper agents, such as
+`function-analyzer`. The skills' instructions themselves load.
 
 ## Test browsers and Burp (optional)
 

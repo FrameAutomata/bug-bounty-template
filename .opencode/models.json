@@ -1,0 +1,7 @@
+{
+  "main": { "variant": "max" },
+  "mythos": { "model": "opencode/deepseek-v4.1-flash-free", "variant": "max" },
+  "opus": { "model": "opencode/deepseek-v4.1-flash-free", "variant": "max" },
+  "sonnet": { "model": "opencode/deepseek-v4.1-flash-free", "variant": "high" },
+  "haiku": { "model": "opencode/mimo-v2.6-flash-free" }
+}

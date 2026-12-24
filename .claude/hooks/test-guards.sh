@@ -98,6 +98,10 @@ expect allow - 'trufflehog filesystem src/ --no-verification'
 # rule files
 expect block - 'echo "*" >> scope.txt'
 expect block - 'sed -i s/5/500/ rate-limit.txt'
+expect block - 'echo "{}" > opencode.json'
+expect block - 'rm -r .opencode'
+expect block - 'sed -i s/deny/allow/ .opencode/plugins/guards.js'
+expect allow - 'cat opencode.json'
 expect block - 'rm .claude/hooks/traffic-guard'
 expect allow - 'cat scope.txt rate-limit.txt 2>/dev/null'
 # wrappers: find the command they run, and nothing else

@@ -1,0 +1,18 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "share": "disabled",
+  "model": "opencode/deepseek-v4.1-flash-free",
+  "small_model": "opencode/mimo-v2.6-flash-free",
+  "enabled_providers": ["opencode"],
+  "provider": {
+    "opencode": {
+      "whitelist": ["deepseek-v4.1-flash-free", "mimo-v2.6-flash-free", "hy4-flash-free"]
+    }
+  },
+  "permission": {
+    "*": "deny",
+    "read": "allow",
+    "glob": "allow",
+    "grep": "allow"
+  }
+}

@@ -11,3 +11,6 @@
 /.direnv/
 /result
 __pycache__/
+
+# Written by tools/browsers.py: paths and ports of this machine
+.opencode/opencode.json

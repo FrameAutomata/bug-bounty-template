@@ -108,7 +108,8 @@ MENTIONS_TRAFFIC = re.compile(
     r"\b(%s)\b" % "|".join(sorted(set(SCANNERS) | UNSUPPORTED | FETCHERS)))
 PROTECTED = re.compile(
     r"(^|/)(scope\.txt|rate-limit\.txt|program\.md)$"
-    r"|(^|/)\.claude(/(hooks|agents|settings[^/]*\.json)(/|$)|/?$)")
+    r"|(^|/)\.claude(/(hooks|agents|settings[^/]*\.json)(/|$)|/?$)"
+    r"|(^|/)opencode\.jsonc?$|(^|/)\.opencode(/|$)")  # OpenCode's side of the guards
 
 
 def block(message):
