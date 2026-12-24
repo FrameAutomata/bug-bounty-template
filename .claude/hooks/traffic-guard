@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""PreToolUse guard for Bash, Monitor and Burp's MCP tools, beside scope-guard. Of
-a Burp call it checks only the required header.
+"""PreToolUse guard for Bash, Monitor and the tools that fetch, beside scope-guard.
+Of those that are not shell commands it checks only the required header.
 
 scope-guard decides where traffic may go. This one decides how much, and from
 whom:
@@ -22,6 +22,7 @@ requests a script makes, and it is not a sandbox against a determined bypass.
 line. tools/browsers.py uses it.
 """
 
+import functools
 import json
 import os
 import re
@@ -106,6 +107,12 @@ KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "{", "}"}
 INTERPRETER = re.compile(r"^(python[0-9.]*|node|deno|bun|ruby|perl|php)$")
 MENTIONS_TRAFFIC = re.compile(
     r"\b(%s)\b" % "|".join(sorted(set(SCANNERS) | UNSUPPORTED | FETCHERS)))
+# The arguments that hold an address by their name; scope-guard has the same list.
+ADDRESS_KEYS = {"url", "urls", "uri", "href", "host", "hostname", "domain", "domains",
+                "target"}
+# Tools that fetch on their own, past Burp and its header rules.
+UNPROXIED = re.compile(
+    r"WebFetch|mcp__(claude-in-chrome|playwright)__.*|mcp__.*[Ff]irecrawl.*__.*")
 PROTECTED = re.compile(
     r"(^|/)(scope\.txt|rate-limit\.txt|program\.md)$"
     r"|(^|/)\.claude(/(hooks|agents|settings[^/]*\.json)(/|$)|/?$)"
@@ -360,6 +367,7 @@ def read_limit(project):
           "Ask the user for the program's limit; the user writes the file.")
 
 
+@functools.lru_cache(maxsize=None)
 def required_headers(project):
     """(name, value) for each `Required header:` line of program.md."""
     try:
@@ -367,15 +375,28 @@ def required_headers(project):
             text = re.sub(r"<!--.*?-->", "", handle.read(), flags=re.S)
     except FileNotFoundError:
         return []
-    found = []
-    for line in re.findall(r"(?im)^[-* \t]*required header:(.*)$", text):
-        line = line.strip().strip("`").strip()
-        if line.lower().rstrip(".") in ("", "-", "no", "none", "n/a"):
+    wrong = ("program.md: write each required header on a line of its own, as `Required "
+             "header: Name: value`, or `Required header: none`. The user writes the file.")
+    found, empty = [], False
+    for line in text.splitlines():
+        mention = re.match(r"(?i)[-*# \t]*required headers?\b", line)
+        if not mention:
+            # A header listed under an empty `Required header:` line would be lost.
+            if empty and re.match(r"[ \t]*([-*] +|`)`?[A-Za-z0-9_-]+:"
+                                  r"|[ \t]*[A-Za-z0-9]+(-[A-Za-z0-9]+)+:", line):
+                block(wrong)
+            empty = empty and not line.strip()
             continue
-        name, _, value = (part.strip() for part in line.partition(":"))
+        exact = re.match(r"(?i)[-* \t]*required header:(.*)$", line)
+        if not exact:
+            block(wrong)
+        given = exact.group(1).strip().strip("`").strip()
+        empty = not given
+        if given.lower().rstrip(".") in ("", "-", "no", "none", "n/a"):
+            continue
+        name, _, value = (part.strip() for part in given.partition(":"))
         if not value or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
-            block("program.md: the required header has to be written as `Name: value`, "
-                  "or `none`. The user writes the file.")
+            block(wrong)
         found.append((name, value))
     return found
 
@@ -409,7 +430,7 @@ def burp_request_headers(request):
     if "content" not in request:  # HTTP/2 takes a map; other fields are not headers
         return [(n.lower(), v.strip()) for n, v in request.get("headers", {}).items()]
     # The extension reads a written-out \r\n as a line break too.
-    text = request["content"].replace("\\r\\n", "\n").replace("\\n", "\n")
+    text = request["content"].replace("\\n", "\n")
     lines = text.replace("\\r", "").replace("\r", "").split("\n\n")[0].split("\n")
     pairs = (line.partition(":") for line in lines[1:])  # after the request line
     return [(n.strip().lower(), v.strip()) for n, _, v in pairs]
@@ -428,6 +449,27 @@ def check_burp(request, project):
         if {v for n, v in sent if n == name.lower()} != {value}:
             block(f"the program requires a header on every request: put "
                   f"'{name}: {value}' in this one's headers, once")
+
+
+def check_unproxied(tool, request, project):
+    """These fetch without passing Burp and cannot be given a header, so a program
+    that requires one closes them for in-scope hosts."""
+    if not required_headers(project):
+        return
+    found, pending = [], [("", request)]
+    while pending:
+        key, value = pending.pop()
+        if isinstance(value, dict):
+            pending += value.items()
+        elif isinstance(value, list):
+            pending += [(key, item) for item in value]
+        elif isinstance(value, str):
+            if key.lower() in ADDRESS_KEYS:
+                found.append(value)
+            found += re.findall(r"""https?://[^\s"'<>`]+""", value)
+    if any_in_scope(found, project):
+        block(f"the program requires a header on every request, which {tool} cannot send. "
+              "Use curl with -H, or a browser that goes through Burp")
 
 
 def processes():
@@ -552,6 +594,13 @@ def check_ffuf(command, context):
         block("the request file names a host that scope.txt does not allow")
 
 
+def any_in_scope(targets, project):
+    """True when one of these may be an address that scope.txt allows. Text with
+    spaces is no address."""
+    targets = [t for t in targets if not re.search(r"\s", t)]
+    return len(scope_rejects(targets, project)) < len(targets)
+
+
 def check_scanner(command, context):
     name, rules = command.name, SCANNERS[command.name]
     limit = read_limit(context.project)
@@ -637,12 +686,10 @@ def on_target(command, context):
             letters = curl_letters(arg) if command.name == "curl" else ""
             # A letter's value is the next word only when nothing follows the letter.
             skip = (arg in VALUE_OPTIONS[command.name]
-                    or (letters[-1:] in CURL_LETTERS if letters == arg[1:] and letters
-                        else False))
+                    or (letters != "" and letters == arg[1:] and letters[-1] in CURL_LETTERS))
     if any(re.match(r"([A-Za-z]+://)?[^/?#=:]*[$`]", a) for a in found):
         return True
-    found = [a for a in found if not re.search(r"\s", a)]
-    return len(scope_rejects(found, context.project)) < len(found)
+    return any_in_scope(found, context.project)
 
 
 def redirect_advice(command):
@@ -650,15 +697,17 @@ def redirect_advice(command):
     name, args = command.name, command.args
     if name == "curl":
         if (any("L" in curl_letters(a) for a in args)
-                or {"--location", "--location-trusted"} & set(args)):
-            return "drop -L"
+                or {"--location", "--location-trusted", "--follow"} & set(args)):
+            return "drop -L or --follow"
     elif name.startswith("wget"):
         if ("max-redirect", "0") not in flags(args):
             return "add --max-redirect=0"
     elif name == "aria2c":
         return "use curl, since aria2c always follows them"
-    elif any(a == "--follow" or re.fullmatch(r"-[A-Za-z]*F[A-Za-z]*", a) for a in args):
-        return "drop --follow"
+    # HTTPie and xh: a download follows redirects too.
+    elif any(a in ("--follow", "--download") or re.fullmatch(r"-[A-Za-z]*[Fd][A-Za-z]*", a)
+             for a in args):
+        return "drop --follow or --download"
     return None
 
 
@@ -691,8 +740,8 @@ def check_fetcher(command, context):
             block(f"a loop of requests needs a sleep of at least {1 / limit:g} s")
 
 
-def check_protected(found):
-    folder = ""  # where `cd` has taken the command line so far
+def check_protected(found, folder):
+    """`folder`: where the shell stands, from the project; `cd` moves it."""
     for command in found:
         name, args = command.name, command.args
         targets = [t for op, t in command.stage.redirects if ">" in op]
@@ -737,8 +786,14 @@ def main():
     call = json.load(sys.stdin)
     cwd = call.get("cwd") or os.getcwd()
     project = os.environ.get("CLAUDE_PROJECT_DIR") or cwd
-    if call.get("tool_name", "").startswith("mcp__burp__"):
+    tool = call.get("tool_name", "")
+    if tool.startswith("mcp__burp__"):
         check_burp(call.get("tool_input", {}), project)
+        return
+    if UNPROXIED.fullmatch(tool):
+        check_unproxied(tool, call.get("tool_input", {}), project)
+        return
+    if tool not in ("Bash", "Monitor"):
         return
     text = call.get("tool_input", {}).get("command") or ""
     if not text:
@@ -751,7 +806,8 @@ def main():
         return
     context = Context(text, found, project, cwd)
 
-    check_protected(found)
+    folder = os.path.relpath(cwd, project)
+    check_protected(found, "" if folder == "." else folder)
     agent = call.get("agent_type", "")
     if agent in OFFLINE_AGENTS:
         check_offline(context, agent)

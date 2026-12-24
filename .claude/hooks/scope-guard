@@ -41,9 +41,7 @@ scanner_re="$edge"'(httpx|nuclei|ffuf|katana|arjun|dnsx|dalfox|sqlmap|feroxbuste
 runner_re="$edge"'(python[0-9.]*|node|deno|bun|ruby|perl|php)([[:space:]]|$)'
 # Other commands that connect somewhere, or that run a tool not listed here. They
 # have uses besides testing, so only "!" hosts are refused to them.
-contact_re="$edge"'(ssh|scp|sftp|rsync|openssl|gnutls-cli|ping|ping6|traceroute|tracepath|mtr|socat|ftp|lftp|websocat|wscat|grpcurl|psql|mysql|redis-cli|smbclient|ldapsearch|testssl(\.sh)?|sslscan|whatweb|uvx|npx|bunx|pipx|uv|nix)([[:space:]]|$)'
-curl_re="$edge"'curl([[:space:]]|$)'
-other_fetch_re="$edge"'(wget|wget2|aria2c|http|https|xh)([[:space:]]|$)'
+contact_re="$edge"'(ssh|scp|sftp|rsync|openssl|gnutls-cli|ping|ping6|traceroute|tracepath|mtr|socat|ftp|lftp|websocat|wscat|grpcurl|psql|mysql|redis-cli|smbclient|ldapsearch|dig|nslookup|whois|subfinder|gau|interactsh-client|testssl(\.sh)?|sslscan|whatweb|uvx|npx|bunx|pipx|uv|nix)([[:space:]]|$)'
 
 url_re='[A-Za-z][A-Za-z0-9+.-]*://[^][:space:]"'"'"'<>`|;&()]+'
 # What a browser takes for a web address, and the one form url_re reads the same.
@@ -54,8 +52,11 @@ full_url_re='^[A-Za-z]+://[^][:space:]/\"'"'"'<>`|;&()]+([/?#][^[:space:]]*)?$'
 # these are dropped. curl's own forms mean other things elsewhere (`wget -b`,
 # `xh --json` and `nmap -A` take no value), so they are dropped for curl only.
 a_value='([[:space:]]+|=)(\$?"([^"\]|\\.)*"|\$?'"'"'[^'"'"']*'"'"'|[^[:space:]]+)'
-value_re='(^|[[:space:]])(-H|--header|--user-agent|--cookie|--referer|--form|--form-string|--post-data|--body-data)'"$a_value"
-curl_value_re='(^|[[:space:]])(-[fgGikMnNsSv]*[AbdeF]|--data|--data-(ascii|binary|raw|urlencode)|--json)'"$a_value"
+value_re='(^|[[:space:]])(-H|--header|--user-agent|--cookie|--referer|--post-data|--body-data)'"$a_value"
+# curl's own, found only as arguments of a curl: the words between it and the option
+# hold no unquoted separator or newline. \1 is what stays.
+word='([^[:blank:]'$'\n'';&|"'"'"'\]|"([^"\]|\\.)*"|'"'"'[^'"'"']*'"'"'|\\.)+'
+curl_value_re='(([[:space:];&|(`/]|^)curl([[:blank:]]+'"$word"')*)[[:blank:]]+(-[fgGikMnNsSv]*[AbdeF]|--data|--data-(ascii|binary|raw|urlencode)|--json|--form|--form-string)'"$a_value"
 quote_chars='["'"'"'\\]'
 stage_breaks='[;&|]'
 separators='[()<>{}`,]'
@@ -68,7 +69,7 @@ ipv4_re='^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$'
 # File names, not hosts. sh, py, md and zip are TLDs too: a bare name under one of
 # them is a target only after a scanner's target flag, or when "!" lists it.
 tld_ext='sh|py|md|zip'
-file_ext='txt|json|jsonl|html?|xml|ya?ml|csv|tsv|log|md|out|sarif|conf|cfg|ini|toml|lst|list|gz|tgz|zip|tar|bz2|xz|pem|key|crt|cer|der|p12|pfx|sh|py|js|mjs|ts|rb|php|jar|sql|db|sqlite|req|har|bak|tmp|bin|png|jpe?g|gif|svg|pdf|nse|lua|exe|dll|enc|sig|asc'
+file_ext='txt|json|jsonl|html?|xml|ya?ml|csv|tsv|log|out|sarif|conf|cfg|ini|toml|lst|list|gz|tgz|tar|bz2|xz|pem|key|crt|cer|der|p12|pfx|js|mjs|ts|rb|php|jar|sql|db|sqlite|req|har|bak|tmp|bin|png|jpe?g|gif|svg|pdf|nse|lua|exe|dll|enc|sig|asc|'"$tld_ext"
 
 # Sets REPLY instead of printing: this runs once per scope entry on every tool
 # call, and a $(...) around it would fork each time.
@@ -121,7 +122,7 @@ inner_wildcard() { [[ $1 != '*' && ${1#\*.} == *'*'* ]]; }
 # that cannot be matched stops everything: skipped, a "!" would protect nothing.
 load() {
   local -n plain=$2 negated=$3
-  local line entry parent
+  local line entry
   [[ -r $1 ]] || return 0
   while IFS= read -r line || [[ -n $line ]]; do
     line="${line%%#*}"
@@ -136,12 +137,11 @@ load() {
     else
       normalize "$entry"
       if inner_wildcard "$REPLY"; then
-        # What is left without the last two labels; the wildcard has to be there.
-        parent=${REPLY%.*.*}
         if [[ $REPLY =~ ^[0-9.*]+$ ]]; then
           unsupported+=("$line is an address pattern, which this guard cannot match. Write it as a range, such as 203.0.113.0/24.")
           continue
-        elif [[ $line != '!'* && ( $parent == "$REPLY" || ${REPLY#"$parent"} == *'*'* ) ]]; then
+        # In scope, the last two labels have to be written out.
+        elif [[ $line != '!'* && ! $REPLY =~ \.[^.*]+\.[^.*]+$ ]]; then
           unsupported+=("$line would put other people's domains in scope. Name the domain in full, such as api-*.example.com.")
           continue
         fi
@@ -166,7 +166,7 @@ matches_any() {
       return 0
     elif [[ $p == */* ]]; then
       if in_range "$host" "$p"; then return 0; fi
-    elif inner_wildcard "$p"; then
+    elif [[ $p == *'*'* ]] && inner_wildcard "$p"; then  # exact hosts skip the call
       # shellcheck disable=SC2053  # $p is meant as a pattern
       if [[ $host == $p ]] && { ((across)) || [[ ${host//[^.]/} == "${p//[^.]/}" ]]; }; then
         return 0
@@ -275,7 +275,7 @@ check_range() {
 
 # $1 = a shell command, $2 = the tool that runs it.
 check_command() {
-  local cmd=${1//$'\\\n'/ } plain rest stage t u prev fetcher=0 scanner=0 runner=0 allow_nt=1
+  local cmd=${1//$'\\\n'/} plain rest stage t u prev fetcher=0 scanner=0 runner=0 allow_nt=1
   local -a urls=() stages=() toks=()
   plain=${cmd//$quote_chars/}
   if [[ $plain =~ $fetch_re ]]; then fetcher=1; fi
@@ -292,19 +292,21 @@ check_command() {
     check_names "$plain" "$2"
   elif ((fetcher || scanner)) || [[ $plain =~ $contact_re ]]; then
     mapfile -t stages <<<"${plain//$stage_breaks/$'\n'}"
+    rest=""
     for stage in "${stages[@]}"; do
       if [[ $stage =~ $fetch_re || $stage =~ $scanner_re || $stage =~ $contact_re ]]; then
-        check_names "$stage" "$2"
+        rest+=$stage$'\n'
       fi
     done
+    check_names "$rest" "$2"
   fi
   ((fetcher || scanner || runner)) || return 0
 
   rest=$cmd
   while [[ $rest =~ $value_re ]]; do rest=${rest/"${BASH_REMATCH[0]}"/ }; done
-  if ((!scanner)) && [[ $plain =~ $curl_re && ! $plain =~ $other_fetch_re ]]; then
-    while [[ $rest =~ $curl_value_re ]]; do rest=${rest/"${BASH_REMATCH[0]}"/ }; done
-  fi
+  while [[ $rest =~ $curl_value_re ]]; do
+    rest=${rest/"${BASH_REMATCH[0]}"/"${BASH_REMATCH[1]} "}
+  done
   urls=()
   [[ $rest != *://* ]] || mapfile -t urls < <(grep -oE "$url_re" <<<"$rest" || true)
   for u in "${urls[@]}"; do

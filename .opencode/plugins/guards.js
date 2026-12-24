@@ -1,12 +1,12 @@
-// OpenCode runs no Claude Code hooks. This plugin runs the same two guard scripts
-// before every tool call, and builds the permissions and agents from .claude/, so
+// OpenCode runs no Claude Code hooks. This plugin runs the ones .claude/settings.json
+// names before every tool call, and builds the permissions and agents from .claude/, so
 // that both harnesses follow one set of files.
 //
 // opencode.json denies everything but reading. Only this plugin opens it up, so if
 // it does not load, nothing can be run or sent.
-import { spawnSync } from "node:child_process"
+import { spawn } from "node:child_process"
 import { readFileSync, readdirSync } from "node:fs"
-import { dirname, join, relative, resolve } from "node:path"
+import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "../..")
@@ -23,17 +23,30 @@ const HOUSEKEEPING = new Set(["compaction", "summary", "title"])
 const read = (path) => readFileSync(join(root, path), "utf8")
 const list = (text) => (text ?? "").split(",").map((item) => item.trim()).filter(Boolean)
 
-function guard(command, args, call) {
-  const run = spawnSync(command, args, {
-    input: JSON.stringify(call),
-    encoding: "utf8",
-    env: { ...process.env, CLAUDE_PROJECT_DIR: root },
-    timeout: 90_000,
+// Runs a hook command of .claude/settings.json as Claude Code would, and fails
+// unless it passes: a guard that could not run blocks too.
+function guard(hook, call) {
+  return new Promise((pass, block) => {
+    const run = spawn("bash", ["-c", hook.command], {
+      env: { ...process.env, CLAUDE_PROJECT_DIR: root },
+      stdio: ["pipe", "ignore", "pipe"],
+      detached: true, // a group of its own, to be stopped whole
+    })
+    let said = ""
+    const timer = setTimeout(() => {
+      process.kill(-run.pid, "SIGKILL")
+      block(new Error("guards: a guard timed out"))
+    }, (hook.timeout ?? 90) * 1000)
+    run.stderr.on("data", (data) => (said += data))
+    run.stdin.on("error", () => {}) // it may stop before reading
+    run.on("error", block)
+    run.on("close", (status) => {
+      clearTimeout(timer)
+      if (status === 0) pass()
+      else block(new Error(said.trim() || "guards: the guard did not run"))
+    })
+    run.stdin.end(JSON.stringify(call))
   })
-  // Anything but a clean pass blocks, a guard that could not run included.
-  if (run.status !== 0) {
-    throw new Error((run.stderr || run.error?.message || "the guard did not run").trim())
-  }
 }
 
 // .claude/settings.json in OpenCode's terms. The last matching rule wins.
@@ -50,8 +63,6 @@ function permissions(settings) {
       else throw new Error(`guards: no OpenCode form for the permission rule ${rule}`)
     }
   }
-  edit[".opencode/*"] = "ask"
-  edit["opencode.json"] = "ask"
   const skill = { "*": "allow" }
   for (const [plugin, on] of Object.entries(settings.enabledPlugins ?? {})) {
     if (!on) skill[plugin.split("@")[0]] = "deny"
@@ -110,6 +121,7 @@ function agents(models, servers) {
 export const Guards = async ({ directory }) => {
   const sessions = new Map() // session id -> agent name
   let servers = []
+  let hooks = []
 
   return {
     config: async (config) => {
@@ -122,6 +134,8 @@ export const Guards = async ({ directory }) => {
       const added = agents(models, servers)
       config.agent = { ...config.agent, ...added }
       config.agent.build = { ...config.agent.build, ...models.main }
+      hooks = settings.hooks.PreToolUse.flatMap(({ matcher, hooks }) =>
+        hooks.map((hook) => ({ ...hook, matcher: new RegExp(matcher) })))
       // Last: whatever fails above leaves the session locked.
       config.permission = permissions(settings)
     },
@@ -135,9 +149,6 @@ export const Guards = async ({ directory }) => {
       let call
       if (tool === "bash") {
         const cwd = resolve(directory, args.workdir ?? ".")
-        if (/^\.(claude|opencode)(\/|$)/.test(relative(root, cwd))) {
-          throw new Error("guards: run commands from the project folder, not from its settings")
-        }
         call = { tool_name: "Bash", tool_input: { command: args.command }, cwd }
       } else if (tool === "webfetch") {
         call = { tool_name: "WebFetch", tool_input: args }
@@ -151,10 +162,11 @@ export const Guards = async ({ directory }) => {
       const agent = sessions.get(sessionID)
       if (agent) call.agent_type = agent
 
-      guard("bash", [join(root, ".claude/hooks/scope-guard")], call)
-      if (call.tool_name === "Bash" || call.tool_name.startsWith("mcp__burp__")) {
-        guard("python3", ["-I", join(root, ".claude/hooks/traffic-guard")], call)
-      }
+      const due = hooks.filter((hook) => hook.matcher.test(call.tool_name))
+      if (!due.length) throw new Error(`guards: no hook covers ${call.tool_name}`)
+      const failed = (await Promise.allSettled(due.map((hook) => guard(hook, call))))
+        .find((result) => result.status === "rejected")
+      if (failed) throw failed.reason
     },
   }
 }

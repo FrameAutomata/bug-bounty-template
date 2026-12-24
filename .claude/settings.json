@@ -36,7 +36,10 @@
       "Edit(/scope.txt)",
       "Edit(/rate-limit.txt)",
       "Edit(/program.md)",
-      "Edit(/.claude/**)"
+      "Edit(/.claude/**)",
+      "Edit(/.opencode/**)",
+      "Edit(/opencode.json)",
+      "Edit(/opencode.jsonc)"
     ],
     "disableBypassPermissionsMode": "disable"
   },
@@ -52,7 +55,7 @@
         ]
       },
       {
-        "matcher": "^(Bash|Monitor|mcp__burp__.*)$",
+        "matcher": "^(Bash|Monitor|WebFetch|mcp__(burp|claude-in-chrome|playwright)__.*|mcp__.*[Ff]irecrawl.*__.*)$",
         "hooks": [
           {
             "type": "command",

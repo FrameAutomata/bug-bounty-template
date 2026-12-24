@@ -100,8 +100,9 @@ scanner at a time, checks `-l` target lists against `scope.txt`, blocks unpaced
 rule files.
 
 `.claude/settings.json` lets passive recon and read-only proxy calls run without
-prompting, asks before scans, crawlers, fuzzers and Intruder, and turns off
-bypass-permissions mode.
+prompting, asks before scans, crawlers, fuzzers and Intruder, refuses ZAP's scans
+and spiders, and turns off bypass-permissions mode. `httpx` is not on either list:
+the two guards are what hold it.
 
 What they do not do:
 
@@ -111,7 +112,7 @@ What they do not do:
 - Names are not resolved, so a hostname pointing into an excluded IP range is not
   caught.
 - If a program bans automated scanning, move the scanner entries in
-  `.claude/settings.json` from `ask` to `deny`.
+  `.claude/settings.json` from `ask` to `deny`, and add `Bash(httpx *)` there.
 
 Test them with `bash .claude/hooks/test-guards.sh`, or `nix flake check`. OpenCode
 runs them through a plugin (below). Other agents that do not run Claude Code hooks
@@ -207,8 +208,8 @@ Leave "Enable tools that can edit your config" off.
 
 The `ask` list in `.claude/settings.json` waits for a click too, even in auto mode,
 and one waiting prompt can stop the whole session until you are back. It covers
-nuclei, ffuf, katana, arjun, trufflehog, ZAP scans, Burp Intruder and settings, and
-edits to `scope.txt`, `rate-limit.txt`, `program.md` and `.claude/`. Before you leave,
+nuclei, ffuf, katana, arjun, trufflehog, Burp Intruder and settings, and edits to
+`scope.txt`, `rate-limit.txt`, `program.md`, `.claude/` and OpenCode's files. Before you leave,
 have Claude run what it needs from that list, and tell it to skip the rest until you
 return.
 
@@ -229,7 +230,8 @@ return.
   in-scope hosts. After changing one, close Burp and run `burp` again; `start`
   refuses until you have. Requests that Claude sends with Burp's MCP tools do not
   go through the proxy, so Claude has to write the header into them; the traffic
-  guard blocks one without it.
+  guard blocks one without it. It also refuses WebFetch, Firecrawl, Claude in
+  Chrome and Playwright on in-scope hosts, since they pass no Burp.
 - Burp Community throttles Intruder and has no Collaborator; `interactsh-client`
   covers out-of-band checks.
 
@@ -248,7 +250,8 @@ the first Burp's history is in one of them.
 Then every session can read every program's history, sign-ins included. If that
 Burp was already running, restart it with `burp`, or it may hide the traffic of
 the program that joined. A shared Burp adds the required header only for the
-program whose `burp` command started it.
+program whose `burp` command started it, and `start` refuses the others that
+need one.
 
 ### ZAP
 

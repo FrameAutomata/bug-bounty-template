@@ -43,8 +43,6 @@ BURP_FILE = DATA / "burp-project.json"
 BURP_KEY = DATA / "burp-key.txt"
 # OpenCode reads this beside opencode.json; kept out of git
 OPENCODE_FILE = ROOT / ".opencode/opencode.json"
-# The required headers that Burp was last started with
-BURP_HEADERS = DATA / "burp-headers.json"
 
 FIREFOX_MCP = "@mozilla/firefox-mcp@0.11.2"
 # Its "slim" preset, plus what answers an alert() or confirm()
@@ -194,15 +192,19 @@ def load_config(moving=False):
     return config
 
 
-def scope_entries():
-    """The hosts and ranges in scope.txt, "!" before the excluded ones. scope-guard
-    reads the file, so that nothing here can disagree with the guard about it."""
-    guard = subprocess.run(
-        ["bash", str(ROOT / ".claude/hooks/scope-guard"), "--list"], text=True,
-        capture_output=True, env={**os.environ, "CLAUDE_PROJECT_DIR": str(ROOT)})
+def ask_guard(*command):
+    """What a guard says about this project. The guards read scope.txt and
+    program.md, so that nothing here can disagree with them about those files."""
+    guard = subprocess.run(command, text=True, capture_output=True,
+                           env={**os.environ, "CLAUDE_PROJECT_DIR": str(ROOT)})
     if guard.returncode != 0:
         die(guard.stderr.strip())
-    return guard.stdout.split()
+    return guard.stdout
+
+
+def scope_entries():
+    """The hosts and ranges in scope.txt, "!" before the excluded ones."""
+    return ask_guard("bash", str(ROOT / ".claude/hooks/scope-guard"), "--list").split()
 
 
 def burp_scope():
@@ -215,14 +217,13 @@ def burp_scope():
             host = ".*"
         elif "/" in host:  # Burp takes an address range as it is
             pass
-        elif "*" in host.removeprefix("*."):
-            # As scope-guard matches it: part of one label, any depth when excluded
-            star = ".*" if rules is exclude else "[^.]*"
-            host = "^" + star.join(map(re.escape, host.split("*"))) + "$"
-        elif host.startswith("*."):
+        elif host.startswith("*.") and "*" not in host[2:]:
             host = r"^.*\." + re.escape(host[2:]) + "$"
         else:
-            host = f"^{re.escape(host)}$"
+            # A `*` inside is, as scope-guard matches it, part of one label, and of
+            # any depth when excluded.
+            star = ".*" if rules is exclude else "[^.]*"
+            host = "^" + star.join(map(re.escape, host.split("*"))) + "$"
         rules += [{"enabled": True, "protocol": p, "host": host, "file": "^/.*"}
                   for p in ("http", "https")]
     if not include:
@@ -231,15 +232,9 @@ def burp_scope():
 
 
 def required_headers():
-    """The `Name: value` headers program.md requires. traffic-guard reads the file,
-    so that nothing here can disagree with the guard about it."""
-    guard = subprocess.run(
-        [sys.executable, "-I", str(ROOT / ".claude/hooks/traffic-guard"),
-         "--required-headers"], text=True, capture_output=True,
-        env={**os.environ, "CLAUDE_PROJECT_DIR": str(ROOT)})
-    if guard.returncode != 0:
-        die(guard.stderr.strip())
-    return guard.stdout.splitlines()
+    """The `Name: value` headers program.md requires."""
+    return ask_guard(sys.executable, "-I", str(ROOT / ".claude/hooks/traffic-guard"),
+                     "--required-headers").splitlines()
 
 
 def header_rules(headers):
@@ -252,6 +247,21 @@ def header_rules(headers):
             rules.append({"category": "regex", "comment": f"program.md: {name}",
                           "enabled": True, "rule_type": "request_header", **change})
     return rules
+
+
+def burp_record(proxy):
+    """Who last started the Burp on `proxy` and with which headers. Beside the
+    program folders, since programs can share a Burp."""
+    return BASE / f"burp-{proxy}.json"
+
+
+def loaded_headers(proxy):
+    """The headers that Burp adds for this program's hosts."""
+    try:
+        record = json.loads(burp_record(proxy).read_text())
+    except FileNotFoundError:
+        return []
+    return record["headers"] if record["project"] == str(ROOT) else []
 
 
 def blocked_patterns():
@@ -326,16 +336,6 @@ def trust_burp(profiles, proxy):
     BURP_KEY.write_text(base64.b64encode(hashlib.sha256(key).digest()).decode() + "\n")
 
 
-def opencode_server(transport, target):
-    """What `claude mcp add` is given, as an entry of OpenCode's `mcp`."""
-    if transport == "http":
-        return {"type": "remote", "url": target[0]}
-    split = target.index("--")
-    env = dict(v.split("=", 1) for f, v in zip(target[:split], target[1:split]) if f == "-e")
-    return {"type": "local", "command": list(target[split + 1:]), "timeout": 60_000,
-            **({"environment": env} if env else {})}
-
-
 def set_opencode(name, server):
     """Put `server` in OpenCode's list under `name`, or take it out when None."""
     config = json.loads(OPENCODE_FILE.read_text()) if OPENCODE_FILE.exists() else {}
@@ -353,12 +353,21 @@ def unregister(name):
     set_opencode(name, None)
 
 
-def register(name, transport, *target):
-    """(Re)register an MCP server for this folder only, where the guards run."""
+def register(name, target, env={}):
+    """(Re)register an MCP server for this folder only, where the guards run: the
+    one at `target`, a URL, or else started by the command `target`."""
     unregister(name)
-    subprocess.run(["claude", "mcp", "add", "--scope", "local", "--transport", transport,
-                    name, *target], cwd=ROOT, stdout=subprocess.DEVNULL, check=True)
-    set_opencode(name, opencode_server(transport, target))
+    if isinstance(target, str):
+        claude = ["http", name, target]
+        opencode = {"type": "remote", "url": target}
+    else:
+        flags = [a for k, v in env.items() for a in ("-e", f"{k}={v}")]
+        claude = ["stdio", name, *flags, "--", *target]
+        opencode = {"type": "local", "command": list(target), "timeout": 60_000,
+                    **({"environment": env} if env else {})}
+    subprocess.run(["claude", "mcp", "add", "--scope", "local", "--transport", *claude],
+                   cwd=ROOT, stdout=subprocess.DEVNULL, check=True)
+    set_opencode(name, opencode)
 
 
 def setup(args):
@@ -413,14 +422,14 @@ def setup(args):
             f"/* Account {letter.upper()} */\n#navigator-toolbox, #nav-bar "
             f"{{ background-color: {COLOURS[letter]} !important; }}\n")
 
-    register("burp", "http", f"http://127.0.0.1:{burp_mcp}/mcp")
+    register("burp", f"http://127.0.0.1:{burp_mcp}/mcp")
     npx = [*nix_shell("nodejs", "geckodriver"), "npx", "-y"]
     # Download everything now: Claude gives a server little time to start.
     subprocess.run([*npx, FIREFOX_MCP, "--version"], stdout=subprocess.DEVNULL, check=True)
     for letter, port in accounts.items():
-        register(server_name(letter), "stdio", "--", *npx, "--prefer-offline", FIREFOX_MCP,
-                 "--connect-existing", "--marionette-port", str(port),
-                 "--tools", FIREFOX_TOOLS)
+        register(server_name(letter),
+                 [*npx, "--prefer-offline", FIREFOX_MCP, "--connect-existing",
+                  "--marionette-port", str(port), "--tools", FIREFOX_TOOLS])
     if chromium:
         # No connections ahead of a click, not even to a host that is then blocked.
         # Only in a new profile: Chromium keeps its own settings in this file.
@@ -432,10 +441,11 @@ def setup(args):
                        stdout=subprocess.DEVNULL, check=True)
         subprocess.run([*npx, CHROMIUM_MCP, "--version"], stdout=subprocess.DEVNULL,
                        check=True)
-        register("chromium", "stdio", "-e", "CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS=1", "--",
-                 *npx, "--prefer-offline", CHROMIUM_MCP,
-                 "--browser-url", f"http://127.0.0.1:{chromium}", *CHROMIUM_MCP_FLAGS,
-                 *(f"--blocked-url-pattern={p}" for p in blocked_patterns()))
+        register("chromium",
+                 [*npx, "--prefer-offline", CHROMIUM_MCP,
+                  "--browser-url", f"http://127.0.0.1:{chromium}", *CHROMIUM_MCP_FLAGS,
+                  *(f"--blocked-url-pattern={p}" for p in blocked_patterns())],
+                 env={"CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS": "1"})
     else:
         unregister("chromium")
 
@@ -466,7 +476,8 @@ def burp(_args):
     shutil.which("burpsuite") or die("burpsuite is not on PATH; run this inside `nix develop`")
     headers = required_headers()
     write_burp_file(proxy, burp_scope(), proxy in others()[0], headers)
-    BURP_HEADERS.write_text(json.dumps(headers) + "\n")
+    burp_record(proxy).write_text(
+        json.dumps({"project": str(ROOT), "headers": headers}) + "\n")
     launch(["burpsuite", f"--config-file={BURP_FILE}"])
     for header in headers:
         print(f"Burp adds `{header}` to requests for in-scope hosts.")
@@ -542,8 +553,7 @@ def start(args):
             "run `tools/browsers.py burp` first")
     if not BURP_KEY.exists():
         die("the browsers do not trust Burp yet; run `tools/browsers.py setup` again")
-    loaded = json.loads(BURP_HEADERS.read_text()) if BURP_HEADERS.exists() else []
-    if required_headers() != loaded:
+    if required_headers() != loaded_headers(proxy):
         die("Burp was not started with the header program.md requires now; close it, "
             "then run `tools/browsers.py burp`")
     for name in names:
