@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""PreToolUse guard for Bash and Monitor, beside scope-guard.
+"""PreToolUse guard for Bash, Monitor and Burp's MCP tools, beside scope-guard. Of
+a Burp call it checks only the required header.
 
 scope-guard decides where traffic may go. This one decides how much, and from
 whom:
@@ -7,7 +8,8 @@ whom:
   - one scanner at a time
   - a target list given to a scanner must pass `scope-guard --filter`
   - no redirect following, host fuzzing or other ways for a scanner to wander
-  - no bulk or unpaced curl
+  - no bulk or unpaced curl, and no redirect following from an in-scope host
+  - the header that program.md requires is sent
   - offline agents send nothing
   - found credentials are not verified against live services
   - the files that define the rules are not edited from the shell
@@ -15,6 +17,9 @@ whom:
 Exit 0 hands the call back to the permission rules; exit 2 blocks it. It reads
 the command as text, so it catches forgotten and wrong flags. It cannot see the
 requests a script makes, and it is not a sandbox against a determined bypass.
+
+`traffic-guard --required-headers` prints the headers program.md requires, one per
+line. tools/browsers.py uses it.
 """
 
 import json
@@ -40,7 +45,7 @@ SCANNERS = {
     "httpx": {
         "require": [("rl", "rate-limit"), ("t", "threads")],
         "forbid": ("rlm", "rate-limit-minute", "fr", "follow-redirects", "config",
-                   "rr", "request"),
+                   "rr", "request", "csp-probe", "tls-probe"),
         "lists": ("l", "list"),
     },
     "katana": {
@@ -56,6 +61,23 @@ SCANNERS = {
 UNSUPPORTED = {"dalfox", "sqlmap", "feroxbuster", "gobuster", "wfuzz", "nikto",
                "nmap", "masscan", "naabu"}
 FETCHERS = {"curl", "wget", "wget2", "aria2c", "http", "https", "xh"}
+# Fetcher options whose value is the next word, so it is not mistaken for a URL.
+CURL_LETTERS = "AbcCdDeEFHKmoPQrtTuUwxXyYz"
+VALUE_OPTIONS = {
+    "curl": {"--" + o for o in (
+        "output", "output-dir", "header", "data", "data-ascii", "data-binary",
+        "data-raw", "data-urlencode", "json", "user-agent", "cookie", "cookie-jar",
+        "referer", "form", "form-string", "request", "user", "proxy", "write-out",
+        "max-time", "connect-timeout", "retry", "retry-delay", "max-redirs", "config",
+        "dump-header", "upload-file", "cacert", "cert", "key", "resolve",
+        "connect-to", "interface", "rate", "limit-rate")},
+    "wget": {"-O", "-o", "-P", "-U", "-T", "-t", "-w", "--header", "--user-agent",
+             "--post-data", "--body-data", "--method"},
+    "aria2c": {"-d", "-o", "-x", "-s", "-j", "--header"},
+    **dict.fromkeys(("http", "https", "xh"), {"-o", "--output", "-a", "--auth", "-A",
+                                              "--auth-type", "-p", "--print"}),
+}
+VALUE_OPTIONS["wget2"] = VALUE_OPTIONS["wget"]
 NETWORK = set(SCANNERS) | UNSUPPORTED | FETCHERS | {
     "subfinder", "gau", "interactsh-client", "nc", "ncat", "netcat", "telnet",
     "ssh", "scp", "sftp", "socat", "dig", "host", "nslookup", "ping", "whois"}
@@ -337,6 +359,76 @@ def read_limit(project):
           "Ask the user for the program's limit; the user writes the file.")
 
 
+def required_headers(project):
+    """(name, value) for each `Required header:` line of program.md."""
+    try:
+        with open(os.path.join(project, "program.md"), encoding="utf-8") as handle:
+            text = re.sub(r"<!--.*?-->", "", handle.read(), flags=re.S)
+    except FileNotFoundError:
+        return []
+    found = []
+    for line in re.findall(r"(?im)^[-* \t]*required header:(.*)$", text):
+        line = line.strip().strip("`").strip()
+        if line.lower().rstrip(".") in ("", "-", "no", "none", "n/a"):
+            continue
+        name, _, value = (part.strip() for part in line.partition(":"))
+        if not value or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+            block("program.md: the required header has to be written as `Name: value`, "
+                  "or `none`. The user writes the file.")
+        found.append((name, value))
+    return found
+
+
+def check_headers(command, context):
+    """Block unless the command sends every header the program requires."""
+    needed = required_headers(context.project)
+    if not needed:
+        return
+    given = flags(command.args)
+    texts = list(command.args)
+    if command.name == "ffuf":
+        texts += [context.read(v, command, "request file") for n, v in given if n == "request"]
+    sent = {("user-agent", v) for n, v in given
+            if n == "user-agent" or (n == "A" and command.name == "curl")
+            or (n == "U" and command.name.startswith("wget"))}
+    for text in texts:
+        text = re.sub(r"^--?(H|headers?)=?", "", text)
+        for line in re.split(r"\\n|\r?\n", text):  # arjun takes several in one value
+            name, _, value = line.partition(":")
+            sent.add((name.strip().lower(), value.strip()))
+    for name, value in needed:
+        if (name.lower(), value) not in sent:
+            option = "--headers" if command.name == "arjun" else "-H"
+            block(f"the program requires a header on every request: add {option} "
+                  f"'{name}: {value}'")
+
+
+def burp_request_headers(request):
+    """(lower-case name, value) for each header of a Burp MCP request."""
+    if "content" not in request:  # HTTP/2 takes a map; other fields are not headers
+        return [(n.lower(), v.strip()) for n, v in request.get("headers", {}).items()]
+    # The extension reads a written-out \r\n as a line break too.
+    text = request["content"].replace("\\r\\n", "\n").replace("\\n", "\n")
+    lines = text.replace("\\r", "").replace("\r", "").split("\n\n")[0].split("\n")
+    pairs = (line.partition(":") for line in lines[1:])  # after the request line
+    return [(n.strip().lower(), v.strip()) for n, _, v in pairs]
+
+
+def check_burp(request, project):
+    """A request sent by Burp's MCP tools, or put in Repeater or Intruder, does not
+    pass the proxy, so the header rules tools/browsers.py gives Burp miss it."""
+    if "targetHostname" not in request:
+        return
+    needed = required_headers(project)
+    if not needed:
+        return
+    sent = burp_request_headers(request)
+    for name, value in needed:
+        if {v for n, v in sent if n == name.lower()} != {value}:
+            block(f"the program requires a header on every request: put "
+                  f"'{name}: {value}' in this one's headers, once")
+
+
 def processes():
     """(pid, first two words of the command line) for each running process."""
     if not os.path.isdir("/proc"):  # macOS
@@ -513,13 +605,70 @@ def check_scanner(command, context):
                 block(f"{name}: -{flag} needs a literal file name or URL")
             check_list(value, command, context)
 
+    if name != "dnsx":
+        check_headers(command, context)
+
     other = running_scanner()
     if other:
         block(f"{other} is still running; one scanning tool at a time")
 
 
+def curl_letters(arg):
+    """The options in a cluster such as -sSLo, up to one that takes a value."""
+    if not re.match(r"-[^-]", arg):
+        return ""
+    end = next((i for i, c in enumerate(arg) if i and c in CURL_LETTERS), len(arg))
+    return arg[1:end + 1]
+
+
+def on_target(command, context):
+    """True when the fetcher may contact an in-scope host. One whose host is held in
+    a variable counts, since it cannot be told apart."""
+    found, skip = [], False
+    for arg in command.args:
+        if skip:
+            skip = False
+        elif not arg.startswith("-"):
+            found.append(arg)
+        elif arg.startswith("--url="):
+            found.append(arg[len("--url="):])
+        else:
+            letters = curl_letters(arg) if command.name == "curl" else ""
+            # A letter's value is the next word only when nothing follows the letter.
+            skip = (arg in VALUE_OPTIONS[command.name]
+                    or (letters[-1:] in CURL_LETTERS if letters == arg[1:] and letters
+                        else False))
+    if any(re.match(r"([A-Za-z]+://)?[^/?#=:]*[$`]", a) for a in found):
+        return True
+    found = [a for a in found if not re.search(r"\s", a)]
+    return len(scope_rejects(found, context.project)) < len(found)
+
+
+def redirect_advice(command):
+    """How to stop the command following redirects, or None when it does not."""
+    name, args = command.name, command.args
+    if name == "curl":
+        if (any("L" in curl_letters(a) for a in args)
+                or {"--location", "--location-trusted"} & set(args)):
+            return "drop -L"
+    elif name.startswith("wget"):
+        if ("max-redirect", "0") not in flags(args):
+            return "add --max-redirect=0"
+    elif name == "aria2c":
+        return "use curl, since aria2c always follows them"
+    elif any(a == "--follow" or re.fullmatch(r"-[A-Za-z]*F[A-Za-z]*", a) for a in args):
+        return "drop --follow"
+    return None
+
+
 def check_fetcher(command, context):
     name, args = command.name, command.args
+    advice = redirect_advice(command)
+    if (advice or required_headers(context.project)) and on_target(command, context):
+        if advice:
+            block(f"a redirect can lead out of scope: {advice}, read the Location "
+                  "header, and request that address by itself if scope.txt allows it")
+        check_headers(command, context)
     if name == "curl" and any(a.startswith("--parallel") or
                               re.fullmatch(r"-[A-Za-z0-9#]*Z[A-Za-z0-9#]*", a) for a in args):
         block("parallel curl ignores the rate limit")
@@ -579,12 +728,20 @@ def check_offline(context, agent):
 
 
 def main():
+    if sys.argv[1:] == ["--required-headers"]:
+        project = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+        for name, value in required_headers(project):
+            print(f"{name}: {value}")
+        return
     call = json.load(sys.stdin)
+    cwd = call.get("cwd") or os.getcwd()
+    project = os.environ.get("CLAUDE_PROJECT_DIR") or cwd
+    if call.get("tool_name", "").startswith("mcp__burp__"):
+        check_burp(call.get("tool_input", {}), project)
+        return
     text = call.get("tool_input", {}).get("command") or ""
     if not text:
         return
-    cwd = call.get("cwd") or os.getcwd()
-    project = os.environ.get("CLAUDE_PROJECT_DIR") or cwd
     try:
         found = commands(text)
     except (ValueError, IndexError):

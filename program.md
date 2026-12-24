@@ -7,7 +7,10 @@ Platform:
 ## Rules that limit testing
 
 Rate limit:
-Required header or email alias for test accounts:
+<!-- One line per header, as `Name: value`, or none. The guard and tools/browsers.py
+     read it. -->
+Required header:
+Email alias for test accounts:
 Prohibited testing (from the policy page):
 Out-of-scope bug classes:
 

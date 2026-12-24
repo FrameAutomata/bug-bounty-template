@@ -181,6 +181,11 @@ return.
   A `!` address range is not blocked. Run `setup` again after changing a `!` line.
 - Burp Community keeps no project, so its history and MCP settings are gone when
   it closes. Loading the scope is what `browsers.py burp` is for.
+- Burp adds each `Required header:` in `program.md` to the browsers' requests for
+  in-scope hosts. After changing one, close Burp and run `burp` again; `start`
+  refuses until you have. Requests that Claude sends with Burp's MCP tools do not
+  go through the proxy, so Claude has to write the header into them; the traffic
+  guard blocks one without it.
 - Burp Community throttles Intruder and has no Collaborator; `interactsh-client`
   covers out-of-band checks.
 
@@ -198,7 +203,8 @@ the first Burp's history is in one of them.
 `setup --burp 0` shares the Burp on the standard ports (8080 and 9876) instead.
 Then every session can read every program's history, sign-ins included. If that
 Burp was already running, restart it with `burp`, or it may hide the traffic of
-the program that joined.
+the program that joined. A shared Burp adds the required header only for the
+program whose `burp` command started it.
 
 ### ZAP
 
@@ -208,6 +214,33 @@ page, then, in the program folder:
     claude mcp add --scope local --transport http zap https://localhost:8282 --header "Authorization: <key>"
 
 Its "Secure Only" option rejects plain `http`. Keep port 8282 on localhost.
+
+Burp stays the main proxy. ZAP is worth adding for its passive scanner, which Burp
+Community lacks: it checks traffic that is already passing and sends nothing itself.
+To put it behind Burp (browser, Burp, ZAP, target):
+
+1. In ZAP's options, under Local Servers/Proxies, change the main proxy's port from
+   8080, which Burp uses, to a free one such as 8180.
+2. Make a context that includes the hosts in `scope.txt` and excludes its `!` hosts.
+   Then tick "Only scan messages in scope" in the passive scanner options, and choose
+   Protected Mode in the toolbar. Without a context in scope there are no alerts.
+3. In Burp, open Settings > Network > Connections > Upstream proxy servers and tick
+   "Override options for this project only", or every other program's Burp sends its
+   traffic to this ZAP too. Add a rule for each `!` host with the proxy host left
+   blank, then below those a rule for each in-scope host with proxy host `127.0.0.1`
+   and ZAP's port. The first match wins.
+
+Do not use `*` as the destination host. Burp passes hosts outside the scope through
+undecrypted, so the browser would meet ZAP's certificate there and refuse it.
+
+- Burp Community forgets these rules when it closes: add them again each time. While
+  they are in place and ZAP is not running, in-scope requests fail.
+- Leave ZAP's spiders and active scan alone: nothing holds them to the rate limit.
+- Take the rules out for request smuggling and other tests that depend on the exact
+  bytes or HTTP version sent, since ZAP may change them on the way.
+- ZAP's session holds the test accounts' tokens, like Burp's history. Start a new one
+  for each program, outside the project folder, and delete it when you are done.
+- Run ZAP for one program at a time.
 
 The hooks and permission rules expect the server names `zap`, `burp`,
 `playwright`, `firefox`, `chromium`, `firefox-<name>` and `chromium-<name>`; a

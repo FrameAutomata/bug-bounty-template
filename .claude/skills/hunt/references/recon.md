@@ -68,6 +68,21 @@ Read Burp or ZAP history through their MCP servers, or from an export saved
 under `recon/`. History holds our test accounts' tokens: redact them in anything
 you write outside `recon/`.
 
+## ZAP passive alerts (optional)
+
+If the user has put ZAP behind Burp (README, "ZAP"), it checks the traffic the
+browsers and Burp already send and adds no requests of its own.
+
+- Browse the feature first, then read the resource `zap://alerts` with
+  `zap_read_resource`, and `zap://alerts/<alertRef>` for one alert's instances. No
+  alerts at all usually means that ZAP has no scope set or Burp is not sending to it.
+- An alert is a lead, not a finding. Missing headers, cookie flags and version
+  banners are usually excluded by the program: drop them unless they are part of a
+  working attack. Take the rest through `validate-finding`.
+- Do not start ZAP's spiders or active scan, or use its baseline and full scan
+  prompts, which do. The guard cannot hold them to the rate limit. Crawl with
+  `katana` and check with `nuclei` instead.
+
 ## What the guard refuses
 
 No rate or concurrency flag, or one above the limit; two scanners at once;

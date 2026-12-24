@@ -41,6 +41,8 @@ DATA = BASE / ROOT.name
 CONFIG = DATA / "config.json"
 BURP_FILE = DATA / "burp-project.json"
 BURP_KEY = DATA / "burp-key.txt"
+# The required headers that Burp was last started with
+BURP_HEADERS = DATA / "burp-headers.json"
 
 FIREFOX_MCP = "@mozilla/firefox-mcp@0.11.2"
 # Its "slim" preset, plus what answers an alert() or confirm()
@@ -209,15 +211,45 @@ def burp_scope():
         host = entry.removeprefix("!")
         if host == "*":
             host = ".*"
+        elif "/" in host:  # Burp takes an address range as it is
+            pass
+        elif "*" in host.removeprefix("*."):
+            # As scope-guard matches it: part of one label, any depth when excluded
+            star = ".*" if rules is exclude else "[^.]*"
+            host = "^" + star.join(map(re.escape, host.split("*"))) + "$"
         elif host.startswith("*."):
             host = r"^.*\." + re.escape(host[2:]) + "$"
-        elif "/" not in host:  # Burp takes an address range as it is
+        else:
             host = f"^{re.escape(host)}$"
         rules += [{"enabled": True, "protocol": p, "host": host, "file": "^/.*"}
                   for p in ("http", "https")]
     if not include:
         die("scope.txt has no in-scope hosts yet; fill it in first")
     return include, exclude
+
+
+def required_headers():
+    """The `Name: value` headers program.md requires. traffic-guard reads the file,
+    so that nothing here can disagree with the guard about it."""
+    guard = subprocess.run(
+        [sys.executable, "-I", str(ROOT / ".claude/hooks/traffic-guard"),
+         "--required-headers"], text=True, capture_output=True,
+        env={**os.environ, "CLAUDE_PROJECT_DIR": str(ROOT)})
+    if guard.returncode != 0:
+        die(guard.stderr.strip())
+    return guard.stdout.splitlines()
+
+
+def header_rules(headers):
+    """Burp rules that send each header once: drop what the request has, then add."""
+    rules = []
+    for header in headers:
+        name = header.partition(":")[0]
+        for change in ({"string_match": f"^{name}:.*$", "string_replace": ""},
+                       {"string_replace": header}):
+            rules.append({"category": "regex", "comment": f"program.md: {name}",
+                          "enabled": True, "rule_type": "request_header", **change})
+    return rules
 
 
 def blocked_patterns():
@@ -230,10 +262,13 @@ def blocked_patterns():
     return [f"*://{h}:*/*" for h in names + addresses]
 
 
-def write_burp_file(proxy, scope, shared):
+def write_burp_file(proxy, scope, shared, headers):
     """`shared`: another program uses this Burp too, so it must not hide what is
     outside this program's scope."""
     include, exclude = scope
+    # Only in scope: a header that names the user is not for third parties.
+    added = {"match_replace_rules": header_rules(headers),
+             "match_replace_disable_out_of_scope": True} if headers else {}
     BURP_FILE.write_text(json.dumps({
         "proxy": {
             "request_listeners": [{
@@ -247,6 +282,7 @@ def write_burp_file(proxy, scope, shared):
             "ssl_pass_through": {
                 "apply_to_out_of_scope_items": not shared, "rules": [],
                 "automatically_add_entries_on_client_ssl_negotiation_failure": False},
+            **added,
         },
         "target": {"scope": {"advanced_mode": True, "include": include,
                              "exclude": exclude}},
@@ -317,7 +353,7 @@ def setup(args):
     if not firefox:
         die("no Firefox found; install one or pass --firefox PATH")
     firefox = os.path.abspath(firefox)
-    scope = burp_scope()
+    scope, headers = burp_scope(), required_headers()
 
     proxies, taken = others()
     number = args.burp if args.burp is not None else old.get("burp")
@@ -341,7 +377,7 @@ def setup(args):
     config = {"project": str(ROOT), "burp": number, "firefox": firefox,
               "accounts": accounts, "chromium": chromium}
     CONFIG.write_text(json.dumps(config, indent=2) + "\n")
-    write_burp_file(proxy, scope, proxy in proxies)
+    write_burp_file(proxy, scope, proxy in proxies, headers)
 
     for letter, port in accounts.items():
         profile = profile_dir(letter)
@@ -403,8 +439,12 @@ def burp(_args):
     if listening(proxy):
         die(f"something already listens on port {proxy}, probably this Burp")
     shutil.which("burpsuite") or die("burpsuite is not on PATH; run this inside `nix develop`")
-    write_burp_file(proxy, burp_scope(), proxy in others()[0])
+    headers = required_headers()
+    write_burp_file(proxy, burp_scope(), proxy in others()[0], headers)
+    BURP_HEADERS.write_text(json.dumps(headers) + "\n")
     launch(["burpsuite", f"--config-file={BURP_FILE}"])
+    for header in headers:
+        print(f"Burp adds `{header}` to requests for in-scope hosts.")
     print(f"Burp is starting with this program's scope and proxy port {proxy}.\n"
           "  1. If it offers to delete old temporary files, choose Leave: they may "
           "belong to\n     another Burp that is still running.\n"
@@ -477,6 +517,10 @@ def start(args):
             "run `tools/browsers.py burp` first")
     if not BURP_KEY.exists():
         die("the browsers do not trust Burp yet; run `tools/browsers.py setup` again")
+    loaded = json.loads(BURP_HEADERS.read_text()) if BURP_HEADERS.exists() else []
+    if required_headers() != loaded:
+        die("Burp was not started with the header program.md requires now; close it, "
+            "then run `tools/browsers.py burp`")
     for name in names:
         port = ports[name]
         now = state(name, port)

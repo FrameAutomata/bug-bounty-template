@@ -25,12 +25,14 @@ validation. Keep the two apart, and never report the first as the second.
 - Go one step at a time. After each request, read what came back: status,
   headers, body, any `Location` redirect, any `Set-Cookie`, and whether state
   changed. A request being sent is not a step succeeding.
-- Follow redirects and multi-step flows to the end. Check the resulting state
-  from a second session or a fresh request instead of trusting the first
-  response.
+- Follow redirects and multi-step flows to the end, one request at a time: read
+  the `Location` header and check it against `scope.txt` before requesting it.
+  Check the resulting state from a second session or a fresh request instead of
+  trusting the first response.
 - Use only accounts you control. For access-control bugs, use two of your own
-  accounts as attacker and victim. Never read, change or delete a real user's
-  data beyond the single smallest record that shows the flaw, and stop there.
+  accounts as attacker and victim. Never set out to read, change or delete a real
+  user's data, not even one record. If a response shows some anyway, stop, keep no
+  copy and tell the user.
 - Use the smallest harmless payload that shows the impact: a unique marker
   string, `document.domain` instead of a cookie grab, a benign
   out-of-band callback. Nothing destructive or noisy.
