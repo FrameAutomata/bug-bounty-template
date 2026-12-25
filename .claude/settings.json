@@ -22,28 +22,31 @@
       "mcp__burp__base64_*",
       "mcp__burp__generate_random_string"
     ],
+    "deny": [
+      "mcp__zap__zap_start_*"
+    ],
     "ask": [
-      "mcp__zap__zap_start_*",
       "mcp__burp__send_to_intruder",
       "mcp__burp__set_*",
       "Bash(nuclei *)",
       "Bash(ffuf *)",
       "Bash(katana *)",
       "Bash(arjun *)",
-      "Bash(httpx *)",
-      "Bash(/run/current-system/sw/bin/httpx *)",
       "Bash(trufflehog *)",
       "Edit(/scope.txt)",
       "Edit(/rate-limit.txt)",
       "Edit(/program.md)",
-      "Edit(/.claude/**)"
+      "Edit(/.claude/**)",
+      "Edit(/.opencode/**)",
+      "Edit(/opencode.json)",
+      "Edit(/opencode.jsonc)"
     ],
     "disableBypassPermissionsMode": "disable"
   },
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "^(Bash|Monitor|WebFetch|mcp__burp__.*|mcp__zap__.*|mcp__playwright__.*|mcp__(firefox|chromium)(-.+)?__.*)$",
+        "matcher": "^(Bash|Monitor|WebFetch|mcp__.*)$",
         "hooks": [
           {
             "type": "command",
@@ -52,7 +55,7 @@
         ]
       },
       {
-        "matcher": "^(Bash|Monitor)$",
+        "matcher": "^(Bash|Monitor|WebFetch|mcp__(burp|claude-in-chrome|playwright)__.*|mcp__.*[Ff]irecrawl.*__.*)$",
         "hooks": [
           {
             "type": "command",

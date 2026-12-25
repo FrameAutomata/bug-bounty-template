@@ -100,8 +100,9 @@ scanner at a time, checks `-l` target lists against `scope.txt`, blocks unpaced
 rule files.
 
 `.claude/settings.json` lets passive recon and read-only proxy calls run without
-prompting, asks before scans, crawlers, fuzzers and Intruder, and turns off
-bypass-permissions mode.
+prompting, asks before scans, crawlers, fuzzers and Intruder, refuses ZAP's scans
+and spiders, and turns off bypass-permissions mode. `httpx` is not on either list:
+the two guards are what hold it.
 
 What they do not do:
 
@@ -111,11 +112,62 @@ What they do not do:
 - Names are not resolved, so a hostname pointing into an excluded IP range is not
   caught.
 - If a program bans automated scanning, move the scanner entries in
-  `.claude/settings.json` from `ask` to `deny`.
+  `.claude/settings.json` from `ask` to `deny`, and add `Bash(httpx *)` there.
 
 Test them with `bash .claude/hooks/test-guards.sh`, or `nix flake check`. OpenCode
-and other agents that do not run Claude Code hooks are unguarded: do not send
-live traffic from them.
+runs them through a plugin (below). Other agents that do not run Claude Code hooks
+are unguarded: do not send live traffic from them.
+
+## OpenCode, with free models
+
+The same skills, agents and guards work in [OpenCode](https://opencode.ai), on the
+free models of its Zen service. OpenCode is not in the dev shell: install it, then
+run `opencode` in the program folder, inside `nix develop`. It needs OpenCode 2: on
+1.x the plugin does not work, and the session can only read. Tested with 2.5.1.
+
+| Agent | In Claude Code | In OpenCode |
+|---|---|---|
+| main session, `opus-hunter` | Opus 5.6 | DeepSeek V4.1 Flash, max |
+| `mythos-auditor` | Mythos 5.2 | DeepSeek V4.1 Flash, max |
+| `sonnet-recon`, `sonnet-reporter` | Sonnet 5.6 | DeepSeek V4.1 Flash, high |
+| `haiku-triage` | Haiku 5.5 | MiMo V2.6 Flash |
+
+**These are not equals.** On the Artificial Analysis Intelligence Index (December
+2026) DeepSeek V4.1 Flash scores 40 at max, between Haiku 5.5 at max (34) and
+Sonnet 5.6 at low effort (46). Opus 5.6 scores 65. Expect more missed bugs and
+more false leads, and validate every finding with care. The agents keep their
+names, so the `hunt` skill reads the same.
+
+**Your data.** A hunt sends the model scope, findings, traffic and test-account
+tokens. `opencode.json` allows only three models, for which OpenCode states zero
+retention and no training: the two above and `hy4-flash-free`. OpenCode 2 ignores
+that list by itself, so the plugin applies it: if the model picker shows others, the
+plugin did not load, and you should stop. Several other free models keep or train on
+what you send, so check [the Zen page](https://opencode.ai/docs/zen/) before adding
+one, and again now and then: free offers end and terms change. Some programs forbid
+sending their data to third-party AI at all.
+
+How it works:
+
+- `.opencode/plugins/guards.js` runs both guard scripts before every tool call,
+  subagents' included, and builds the permissions and agents from `.claude/`.
+- `opencode.json` denies everything but reading, and the plugin opens it up. If
+  the plugin does not load, nothing can be run or sent.
+- What waits for a click in Claude Code waits here too, and so does any command or
+  MCP tool that `.claude/settings.json` does not allow. There is no auto mode:
+  never use `--auto`, which approves all of it. "Allow always" is kept for the
+  project, for later sessions too.
+- Tools the guards cannot check stay locked: Code Mode (`execute`), automations,
+  OpenCode's own browser, worktrees, moving a session, and whatever a later release
+  adds. MCP tools are called directly instead. The `explore` agent can only read.
+- `.opencode/models.json` sets each agent's model.
+- `tools/browsers.py setup` writes the browser and Burp servers to
+  `.opencode/opencode.json`. Add ZAP there by hand, under `mcp`, with the name
+  `zap`.
+
+What is missing: the skills' `Workflow` scripts and slash commands, such as
+`/insecure-defaults:audit`, and their own helper agents, such as
+`function-analyzer`. The skills' instructions themselves load.
 
 ## Test browsers and Burp (optional)
 
@@ -163,8 +215,8 @@ Leave "Enable tools that can edit your config" off.
 
 The `ask` list in `.claude/settings.json` waits for a click too, even in auto mode,
 and one waiting prompt can stop the whole session until you are back. It covers
-nuclei, ffuf, katana, arjun, trufflehog, ZAP scans, Burp Intruder and settings, and
-edits to `scope.txt`, `rate-limit.txt`, `program.md` and `.claude/`. Before you leave,
+nuclei, ffuf, katana, arjun, trufflehog, Burp Intruder and settings, and edits to
+`scope.txt`, `rate-limit.txt`, `program.md`, `.claude/` and OpenCode's files. Before you leave,
 have Claude run what it needs from that list, and tell it to skip the rest until you
 return.
 
@@ -181,6 +233,12 @@ return.
   A `!` address range is not blocked. Run `setup` again after changing a `!` line.
 - Burp Community keeps no project, so its history and MCP settings are gone when
   it closes. Loading the scope is what `browsers.py burp` is for.
+- Burp adds each `Required header:` in `program.md` to the browsers' requests for
+  in-scope hosts. After changing one, close Burp and run `burp` again; `start`
+  refuses until you have. Requests that Claude sends with Burp's MCP tools do not
+  go through the proxy, so Claude has to write the header into them; the traffic
+  guard blocks one without it. It also refuses WebFetch, Firecrawl, Claude in
+  Chrome and Playwright on in-scope hosts, since they pass no Burp.
 - Burp Community throttles Intruder and has no Collaborator; `interactsh-client`
   covers out-of-band checks.
 
@@ -198,7 +256,9 @@ the first Burp's history is in one of them.
 `setup --burp 0` shares the Burp on the standard ports (8080 and 9876) instead.
 Then every session can read every program's history, sign-ins included. If that
 Burp was already running, restart it with `burp`, or it may hide the traffic of
-the program that joined.
+the program that joined. A shared Burp adds the required header only for the
+program whose `burp` command started it, and `start` refuses the others that
+need one.
 
 ### ZAP
 
@@ -208,6 +268,33 @@ page, then, in the program folder:
     claude mcp add --scope local --transport http zap https://localhost:8282 --header "Authorization: <key>"
 
 Its "Secure Only" option rejects plain `http`. Keep port 8282 on localhost.
+
+Burp stays the main proxy. ZAP is worth adding for its passive scanner, which Burp
+Community lacks: it checks traffic that is already passing and sends nothing itself.
+To put it behind Burp (browser, Burp, ZAP, target):
+
+1. In ZAP's options, under Local Servers/Proxies, change the main proxy's port from
+   8080, which Burp uses, to a free one such as 8180.
+2. Make a context that includes the hosts in `scope.txt` and excludes its `!` hosts.
+   Then tick "Only scan messages in scope" in the passive scanner options, and choose
+   Protected Mode in the toolbar. Without a context in scope there are no alerts.
+3. In Burp, open Settings > Network > Connections > Upstream proxy servers and tick
+   "Override options for this project only", or every other program's Burp sends its
+   traffic to this ZAP too. Add a rule for each `!` host with the proxy host left
+   blank, then below those a rule for each in-scope host with proxy host `127.0.0.1`
+   and ZAP's port. The first match wins.
+
+Do not use `*` as the destination host. Burp passes hosts outside the scope through
+undecrypted, so the browser would meet ZAP's certificate there and refuse it.
+
+- Burp Community forgets these rules when it closes: add them again each time. While
+  they are in place and ZAP is not running, in-scope requests fail.
+- Leave ZAP's spiders and active scan alone: nothing holds them to the rate limit.
+- Take the rules out for request smuggling and other tests that depend on the exact
+  bytes or HTTP version sent, since ZAP may change them on the way.
+- ZAP's session holds the test accounts' tokens, like Burp's history. Start a new one
+  for each program, outside the project folder, and delete it when you are done.
+- Run ZAP for one program at a time.
 
 The hooks and permission rules expect the server names `zap`, `burp`,
 `playwright`, `firefox`, `chromium`, `firefox-<name>` and `chromium-<name>`; a
