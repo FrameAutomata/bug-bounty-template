@@ -122,7 +122,8 @@ are unguarded: do not send live traffic from them.
 
 The same skills, agents and guards work in [OpenCode](https://opencode.ai), on the
 free models of its Zen service. OpenCode is not in the dev shell: install it, then
-run `opencode` in the program folder, inside `nix develop`. Tested with 1.19.3.
+run `opencode` in the program folder, inside `nix develop`. It needs OpenCode 2: on
+1.x the plugin does not work, and the session can only read. Tested with 2.5.1.
 
 | Agent | In Claude Code | In OpenCode |
 |---|---|---|
@@ -139,10 +140,12 @@ names, so the `hunt` skill reads the same.
 
 **Your data.** A hunt sends the model scope, findings, traffic and test-account
 tokens. `opencode.json` allows only three models, for which OpenCode states zero
-retention and no training: the two above and `hy4-flash-free`. Several other free
-models keep or train on what you send, so check [the Zen page](https://opencode.ai/docs/zen/)
-before adding one, and again now and then: free offers end and terms change. Some
-programs forbid sending their data to third-party AI at all.
+retention and no training: the two above and `hy4-flash-free`. OpenCode 2 ignores
+that list by itself, so the plugin applies it: if the model picker shows others, the
+plugin did not load, and you should stop. Several other free models keep or train on
+what you send, so check [the Zen page](https://opencode.ai/docs/zen/) before adding
+one, and again now and then: free offers end and terms change. Some programs forbid
+sending their data to third-party AI at all.
 
 How it works:
 
@@ -152,7 +155,11 @@ How it works:
   the plugin does not load, nothing can be run or sent.
 - What waits for a click in Claude Code waits here too, and so does any command or
   MCP tool that `.claude/settings.json` does not allow. There is no auto mode:
-  never use `--auto`, which approves all of it.
+  never use `--auto`, which approves all of it. "Allow always" is kept for the
+  project, for later sessions too.
+- Tools the guards cannot check stay locked: Code Mode (`execute`), automations,
+  OpenCode's own browser, worktrees, moving a session, and whatever a later release
+  adds. MCP tools are called directly instead. The `explore` agent can only read.
 - `.opencode/models.json` sets each agent's model.
 - `tools/browsers.py setup` writes the browser and Burp servers to
   `.opencode/opencode.json`. Add ZAP there by hand, under `mcp`, with the name
