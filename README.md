@@ -96,8 +96,14 @@ fetch or browser call that names a `!` host.
 
 `.claude/hooks/traffic-guard` enforces `rate-limit.txt` on scanners, allows one
 scanner at a time, checks `-l` target lists against `scope.txt`, blocks unpaced
-`curl`, keeps the offline agents offline and stops the usual shell writes to the
-rule files.
+`curl`, keeps the offline agents offline and stops the usual writes to the rule
+files. It also refuses to start another agent, or a container that mounts more than
+this folder.
+
+`.claude/hooks/closed-domains.txt` names domains where each customer has a host of
+their own. The guards refuse every host under one to every tool, unless `scope.txt`
+lists it, and refuse to list the hosts under one. A `read` line lets pages of one host
+be opened, and nothing more. The file is optional, and the template does not have it.
 
 `.claude/settings.json` lets passive recon and read-only proxy calls run without
 prompting, asks before scans, crawlers, fuzzers and Intruder, refuses ZAP's scans

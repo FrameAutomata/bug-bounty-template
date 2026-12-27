@@ -13,6 +13,9 @@ whom:
   - offline agents send nothing
   - found credentials are not verified against live services
   - the files that define the rules are not edited from the shell
+  - no further agent is started, and no container gets at the rest of the machine
+  - no command that could connect names a host under a domain in closed-domains.txt,
+    unless scope.txt lists it
 
 Exit 0 hands the call back to the permission rules; exit 2 blocks it. It reads
 the command as text, so it catches forgotten and wrong flags. It cannot see the
@@ -40,13 +43,15 @@ SCANNERS = {
         "require": [("rl", "rate-limit"), ("c", "concurrency")],
         "forbid": ("rld", "rate-limit-duration", "rlm", "rate-limit-minute",
                    "per-host-rate-limit", "dast", "fuzz", "dts", "dast-server",
-                   "code", "fr", "follow-redirects", "config"),
+                   "code", "fr", "follow-redirects", "fhr", "follow-host-redirects",
+                   "config"),
         "lists": ("l", "list"),
     },
     "httpx": {
         "require": [("rl", "rate-limit"), ("t", "threads")],
-        "forbid": ("rlm", "rate-limit-minute", "fr", "follow-redirects", "config",
-                   "rr", "request", "csp-probe", "tls-probe"),
+        "forbid": ("rlm", "rate-limit-minute", "fr", "follow-redirects", "fhr",
+                   "follow-host-redirects", "config", "rr", "request", "csp-probe",
+                   "tls-probe"),
         "lists": ("l", "list"),
     },
     "katana": {
@@ -103,6 +108,35 @@ SHELLS = {"bash", "sh", "zsh", "dash"}
 LEAVES_FILES = {"cd", "pushd", "mkdir", "echo", "printf", "sleep", "date", "cat",
                 "head", "tail", "wc", "ls", "grep", "test", "[", "true", "set",
                 "export"}
+# Commands that only handle text and files. Together they may name a closed host, as in
+# `grep x.example.com notes.md`. git is here for its commit messages: the addresses given
+# to the subcommands in GIT_REMOTE are checked on their own.
+TEXT_ONLY = LEAVES_FILES | {
+    "", ":", "[[", "awk", "base64", "basename", "break", "case", "chmod", "cmp", "column",
+    "comm", "command", "continue", "cp", "cut", "diff", "dirname", "done", "egrep", "esac",
+    "exit", "false", "fgrep", "fi", "file", "find", "fold", "for", "git", "in", "join",
+    "jq", "less", "ln", "local", "man", "md5sum", "more", "mv", "nl", "paste", "popd",
+    "pwd", "read", "readlink", "realpath", "return", "rev", "rg", "rm", "sed", "seq",
+    "sha256sum", "shift", "sort", "stat", "tac", "tee", "touch", "tr", "tree", "type",
+    "uniq", "unset", "wait", "which",
+    "declare", "du", "gunzip", "gzip", "iconv", "od", "readonly", "sha1sum", "strings",
+    "tar", "typeset", "unzip", "xxd", "zcat", "zgrep", "zip"}
+GIT_REMOTE = {"archive", "clone", "fetch", "ls-remote", "pull", "push", "remote",
+              "submodule"}
+# To these, a name like `example.com` is a package, not a host.
+PACKAGE_TOOLS = {"bundle", "composer", "gem", "npm", "npx", "pip", "pip3", "pipx", "pnpm",
+                 "uv", "yarn"}
+# How the shell and awk connect, or run another program, by themselves.
+SELF_CONNECTS = re.compile(r"/dev/(tcp|udp)/|/inet[46]?/|\bsystem\s*\(|\|\s*getline")
+# They list the hosts under a domain.
+ENUMERATORS = {"subfinder", "gau"}
+# A name with a dot in it. What a variable in braces or a wildcard stands for is left
+# out, so `${x}.example.com` and `*.example.com` both give `.example.com`.
+# Without the first part, a long word with no dot would take minutes.
+HOST_NAME = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)+")
+# An argument that is an address as a whole: user@host:22, https://host/path, host:dir.
+ADDRESS = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*://)?(?:[^@/\s]*@)?([\w-]+(?:\.[\w-]+)+)\.?"
+                     r"(?::[^/\s]*)?(?:[/?#].*)?")
 KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "{", "}"}
 INTERPRETER = re.compile(r"^(python[0-9.]*|node|deno|bun|ruby|perl|php)$")
 MENTIONS_TRAFFIC = re.compile(
@@ -117,6 +151,16 @@ PROTECTED = re.compile(
     r"(^|/)(scope\.txt|rate-limit\.txt|program\.md)$"
     r"|(^|/)\.claude(/(hooks|agents|settings[^/]*\.json)(/|$)|/?$)"
     r"|(^|/)opencode\.jsonc?$|(^|/)\.opencode(/|$)")  # OpenCode's side of the guards
+# The same files, as a program's source may name them.
+PROTECTED_NAME = re.compile(
+    r"scope\.txt|rate-limit\.txt|program\.md|non-target-hosts\.txt|closed-domains\.txt"
+    r"|\.claude/(hooks|agents|settings)|opencode\.jsonc?|\.opencode\b|(scope|traffic)-guard")
+# Agents. One started from here may stand where no guard runs, or be told to load none.
+AGENTS = {"claude", "claude-code", "opencode", "opencode-ai", "codex", "gemini",
+          "gemini-cli", "aider", "goose", "amp", "crush", "cursor-agent"}
+AGENT_SUBCOMMANDS = {"auth", "doctor", "mcp", "models", "plugin", "stats", "update",
+                     "upgrade"}
+CONTAINERS = {"docker", "podman", "nerdctl"}
 
 
 def block(message):
@@ -441,10 +485,18 @@ def check_burp(request, project):
     pass the proxy, so the header rules tools/browsers.py gives Burp miss it."""
     if "targetHostname" not in request:
         return
+    sent = burp_request_headers(request)
+    if closed_rules(project)[0]:
+        # A shared server picks the site by the name in the request, not by the address
+        # it was reached at.
+        lines = [v for n, v in sent if n == "host"]
+        lines += [str(v) for n, v in request.get("pseudoHeaders", {}).items()
+                  if n.lower() == ":authority"]
+        lines += re.findall(r"\A\s*\S+\s+\w+://([^/\s]+)", request.get("content", ""))
+        refuse_closed(set(), {n.lower() for v in lines for n in HOST_NAME.findall(v)}, project)
     needed = required_headers(project)
     if not needed:
         return
-    sent = burp_request_headers(request)
     for name, value in needed:
         if {v for n, v in sent if n == name.lower()} != {value}:
             block(f"the program requires a header on every request: put "
@@ -740,13 +792,46 @@ def check_fetcher(command, context):
             block(f"a loop of requests needs a sleep of at least {1 / limit:g} s")
 
 
-def check_protected(found, folder):
+def heredocs(text):
+    """The bodies of the here-documents in a shell line, quoted or not."""
+    return [m.group(2) for m in re.finditer(
+        r"(?ms)(?<!<)<<(?!<)-?[ \t]*['\"]?([A-Za-z_]\w*)['\"]?[^\n]*\n(.*?)^[ \t]*\1[ \t]*$", text)]
+
+
+def inline_code(command, before, text):
+    """The source that an interpreter is given in the call itself: `-c code`, a
+    here-document, or what an echo pipes into it."""
+    args = command.args
+    code = [v for n, v in flags(args) if re.fullmatch(r"[A-Za-z]*[ceEpr]|eval|print", n)]
+    if not code and all(a == "-" or a.startswith("-") for a in args):
+        code = heredocs(text) + [t for op, t in command.stage.redirects if op == "<<<"]
+        code += [a for c in before if c.name in ("echo", "printf") for a in c.args]
+    return "\n".join(code)
+
+
+def check_protected(found, folder, text):
     """`folder`: where the shell stands, from the project; `cd` moves it."""
-    for command in found:
+    for i, command in enumerate(found):
         name, args = command.name, command.args
         targets = [t for op, t in command.stage.redirects if ">" in op]
         plain = [a for a in args if not a.startswith("-")]
-        if name in ("rm", "mv", "tee", "truncate", "chmod", "chown", "shred"):
+        if INTERPRETER.match(name):
+            if PROTECTED_NAME.search(inline_code(command, found[:i], text)):
+                block("scope.txt, rate-limit.txt, program.md and the guard settings are "
+                      "the user's to change. To read one, use cat or grep.")
+            if name in ("perl", "ruby") and any(re.match(r"-[A-Za-z]*i", a) for a in args):
+                targets += plain
+        if name == "dd":
+            targets += [a[len("of="):] for a in args if a.startswith("of=")]
+        elif name == "sort" or name not in TEXT_ONLY:
+            targets += [v for n, v in flags(args)
+                        if n in ("o", "O", "output", "output-document")]
+            if name == "curl":  # -so file, -ofile
+                targets += [a[len(curl_letters(a)) + 1:] or args[j + 1]
+                            for j, a in enumerate(args)
+                            if curl_letters(a).endswith("o") and args[j + 1:] + [a[2:]]]
+        if name in ("rm", "mv", "tee", "truncate", "chmod", "chown", "shred", "sponge",
+                    "patch", "ed", "ex"):
             targets += plain
         elif name in ("cp", "ln", "install", "rsync"):
             targets += plain[-1:]
@@ -763,6 +848,222 @@ def check_protected(found, folder):
                   "the user's to change. Ask the user.")
         if name in ("cd", "pushd") and plain:
             folder = os.path.join(folder, plain[0])
+
+
+def text_only(command):
+    """True for a command that cannot connect to a host its arguments name. What a
+    `sh -c` runs is judged by itself, and names may be put through the scope filter."""
+    name, args = command.name, command.args
+    if name in SHELLS:
+        for i, arg in enumerate(args):
+            if re.fullmatch(r"-[a-z]*c[a-z]*", arg):
+                return True
+            # `-o pipefail` is still an option; the first other word is a script.
+            if arg[:1] in ("-", "+") or i and re.fullmatch("[-+][a-z]*o", args[i - 1]):
+                continue
+            return i == 0 and arg.endswith(".claude/hooks/scope-guard")
+        return False
+    return name in TEXT_ONLY
+
+
+def closed_rules(project):
+    """From closed-domains.txt, which is optional: the closed domains, and
+    {(command, option): domain} for options that take the name of a customer's site
+    instead of its address."""
+    path = os.path.join(project, ".claude/hooks/closed-domains.txt")
+    domains, options = set(), {}
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as handle:
+            lines = [line.split("#")[0].lower().split() for line in handle]
+        domains = {words[0] for words in lines if len(words) == 1}
+        for words in lines:
+            if words[:1] == ["option"]:
+                if len(words) != 4 or words[3] not in domains:
+                    block("closed-domains.txt: write `option <command> <--option> <domain>`, "
+                          "with a domain that has a line of its own")
+                options[words[1], words[2].lstrip("-")] = words[3]
+    return domains, options
+
+
+def refuse_closed(names, own, project):
+    """Block if one of `names` is under a closed domain and not in scope.txt. A closed
+    domain itself counts only if it is in `own`."""
+    if not names | own:
+        return
+    run = subprocess.run(
+        ["bash", os.path.join(project, ".claude/hooks/scope-guard"), "--closed"],
+        input="".join(f"{n}\n" for n in sorted(names | own)), capture_output=True,
+        text=True, env={**os.environ, "CLAUDE_PROJECT_DIR": project}, timeout=50)
+    if run.returncode != 0:
+        block(f"the check for closed domains failed: {run.stderr.strip()}")
+    for line in run.stdout.splitlines():
+        host, domain = line.split()
+        if host != domain or host in own:
+            block(f"{host} is not in scope.txt, and under {domain} any other host may be "
+                  "somebody else's site. Do not contact it, and do not rephrase the call "
+                  "to get past this check. If it is only text to search for or write "
+                  "down, do that in a command that runs nothing else.")
+
+
+def substituted(text):
+    """The commands in each $(...) and `...`, also inside quotes and here-documents. A
+    here-document with a quoted delimiter is only data."""
+    text = re.sub(r"(?ms)<<-?[ \t]*(['\"])(\w+)\1.*?^[ \t]*\2[ \t]*$", " ", text)
+    # One word between backticks is a name in a message, not a command.
+    bodies = [b for b in re.findall(r"(?<!\\)`([^`]*)`", text) if len(b.split()) > 1]
+    for match in re.finditer(r"\$\((?!\()", text):
+        depth, end = 1, match.end()
+        while end < len(text) and depth:
+            depth += {"(": 1, ")": -1}.get(text[end], 0)
+            end += 1
+        bodies.append(text[match.end():end - 1])
+    found = []
+    for body in bodies:
+        try:
+            found += commands(body)
+        except (ValueError, IndexError):
+            found.append(Command("?", [], Stage([], [], ""), []))
+    return found
+
+
+def assigned(text):
+    """What the text gives to variables: the b.c of `a=b.c`, and the words of a `for`."""
+    found = []
+    for stage in stages(strip_heredocs(text)):
+        words = [w for w in stage.words if w not in KEYWORDS | {"declare", "export", "local"}]
+        if words[:1] == ["for"]:
+            found += words[3:]
+        for word in words:
+            value = re.fullmatch(r"[A-Za-z_]\w*\+?=(.*)", word, re.S)
+            if not value:
+                break
+            found.append(value.group(1))
+    return {word.lower() for value in found for word in value.split()}
+
+
+def check_enumerator(command, before):
+    """subfinder and gau list the hosts under a domain, so the domain must be in plain
+    sight. `before` holds the commands to the left of this one."""
+    left = [c for c in before if c.stage is not command.stage]
+    piped = (left and left[-1].stage.separator == "|"
+             or any("<" in op for op, _ in command.stage.redirects))
+    listed = {n for n, _ in flags(command.args)} & {"dL", "list"}
+    hidden = any(re.search(r"[$`]", arg) for i, arg in enumerate(command.args)
+                 if command.args[max(i - 1, 0)] not in ("-o", "--o", "-output", "-oD"))
+    if (piped or listed or hidden) and not informational(command):
+        block(f"{command.name}: name the domains on the command line, not in a file, a "
+              "pipe or a variable, so they can be checked")
+
+
+def check_listing(command, domains):
+    """Refuse to list the hosts under a closed domain, also where scope.txt has the
+    domain's own name, which makes every other check let it pass."""
+    names = {n for n, _ in flags(command.args)}
+    if (command.name == "subfinder" or command.name == "gau" and "subs" in names
+            or command.name == "dnsx" and names & {"d", "domain"}):
+        asked = {n.lower() for arg in command.args for n in HOST_NAME.findall(arg)}
+        for domain in sorted(asked & domains):
+            block(f"{command.name}: this lists the hosts under {domain}, and they may be "
+                  "other people's sites, even if scope.txt has the domain itself")
+
+
+def short_option(command, tool, letter):
+    """The values of `tool -s value`, also as `npx @tool/cli -s value`. One letter means
+    something else to every command, so it counts only after the tool's own name."""
+    own = re.compile(rf"(?:.*/)?{re.escape(tool)}(?:[@_-].*)?|@{re.escape(tool)}/.*", re.I)
+    words = [command.name, *command.args]
+    for i, word in enumerate(words):
+        if (i == 0 or command.name in PACKAGE_TOOLS) and own.fullmatch(word):
+            return [v for n, v in flags(words[i + 1:]) if n == letter and v]
+    return []
+
+
+def check_closed(text, found, project):
+    """Keep hosts that may be somebody else's site out of every command that could
+    connect. `found` is None when the command could not be parsed."""
+    domains, options = closed_rules(project)
+    if not domains:
+        return
+    inner = substituted(text)
+    for group in (found or [], inner):
+        for i, command in enumerate(group):
+            check_listing(command, domains)
+            if command.name in ENUMERATORS:
+                check_enumerator(command, group[:i])
+    loud = [c for c in (found or []) + inner if not text_only(c)]
+    remote = [c for c in (found or []) + inner
+              if c.name == "git" and GIT_REMOTE & set(c.args)]
+
+    # A host under a closed domain counts wherever it stands: it may reach the tool
+    # through a pipe, a variable or a here-document. The domain's own name may be the
+    # company's, in any text, so it counts only as an argument or a variable of its own,
+    # and as an argument to a fetcher not at all: scope-guard tells its addresses from
+    # its request bodies.
+    anywhere, named = set(), set()
+    if found is None or loud or SELF_CONNECTS.search(text):
+        plain = text.replace("\\\n", "")
+        for (tool, option), domain in options.items():
+            # Also ./tool_linux_amd64, and `docker run vendor/tool`.
+            sites = []
+            if len(option) == 1:
+                sites = [s for c in loud for s in short_option(c, tool, option)]
+            elif tool in plain.lower():
+                sites = re.findall(rf"(?<![\w-])--?{re.escape(option)}(?:=|\s+)[\"']?"
+                                   r"([^\s\"';&|)]+)", plain)
+            named |= {s.lower() if "." in s else f"{s.lower()}.{domain}" for s in sites}
+        plain = re.sub(r"(?m)^\s*#.*$", " ", plain)
+        plain = re.sub(r"(?i)\b(origin|referer):\s*[^\s\"']+", " ", plain)
+        plain = re.sub(r"%(25)*[0-9A-Fa-f]{2}|\\[nrt]", " ", plain)  # %2Fhost, \nhost
+        anywhere = {n.lower() for n in HOST_NAME.findall(plain)}
+    if found is not None and (loud or remote):
+        named |= assigned(text)
+    for command in loud + remote:
+        if command.name not in FETCHERS:
+            package = command.name in PACKAGE_TOOLS or command.args[:2] == ["-m", "pip"]
+            parts = [p for a in command.args for p in re.split("[=,]", a)
+                     if "://" in p or not package]
+            named |= {m.group(1).lower() for m in map(ADDRESS.fullmatch, parts) if m}
+    refuse_closed(anywhere, named, project)
+
+
+def check_agent(command):
+    """A second agent gets the guards of the folder it starts in, if any."""
+    name, args = command.name, command.args
+    plain = [a for a in args if not a.startswith("-")]
+    if name in ("npx", "bunx") and plain:
+        name = re.sub(r"(?<=.)@[^/]*$", "", plain[0]).rpartition("/")[2]
+        args = args[args.index(plain[0]) + 1:]
+        plain = plain[1:]
+    if name not in AGENTS or {n for n, _ in flags(args)} & {"help", "h", "version", "v", "V"}:
+        return
+    if plain[:1] and plain[0] in AGENT_SUBCOMMANDS and "serve" not in plain:
+        return
+    block(f"{name} would start an agent that these guards may not cover. Use a subagent, "
+          "or ask the user to start it.")
+
+
+def check_container(command, project, cwd):
+    """Refuse a container that could change the rules, or read the keys of this user."""
+    if command.name not in CONTAINERS or not {"run", "create"} & set(command.args[:3]):
+        return
+    home = os.path.expanduser("~")
+    sources = []
+    for name, value in flags(command.args):
+        if name == "privileged" or value == "host" and name in ("pid", "userns", "ipc"):
+            block(f"a container with --{name} is not separated from this machine")
+        if name in ("v", "volume"):
+            sources.append(value.split(":")[0])
+        elif name == "mount":
+            sources += re.findall(r"(?:^|,)(?:source|src)=([^,]*)", value)
+    for source in sources:
+        path = re.sub(r"\$(PWD\b|\{PWD\}|\(pwd\))", lambda _: cwd, source)
+        if not re.match(r"[./~$]", path):
+            continue  # a named volume
+        path = os.path.normpath(os.path.join(cwd, os.path.expanduser(path)))
+        inside = path == project or path.startswith((project + "/", "/tmp/"))
+        if "$" in path or not inside or (home + "/").startswith(path.rstrip("/") + "/"):
+            block(f"a container may mount only this project's folder or one in /tmp, "
+                  f"written out, not {source}")
 
 
 def check_offline(context, agent):
@@ -803,11 +1104,16 @@ def main():
     except (ValueError, IndexError):
         if MENTIONS_TRAFFIC.search(text):
             block("this command cannot be parsed; simplify the quoting")
+        check_closed(text, None, project)
         return
     context = Context(text, found, project, cwd)
+    check_closed(text, found, project)
 
     folder = os.path.relpath(cwd, project)
-    check_protected(found, "" if folder == "." else folder)
+    check_protected(found, "" if folder == "." else folder, text)
+    for command in found:
+        check_agent(command)
+        check_container(command, project, cwd)
     agent = call.get("agent_type", "")
     if agent in OFFLINE_AGENTS:
         check_offline(context, agent)

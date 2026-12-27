@@ -48,7 +48,7 @@ guarded() {
   CLAUDE_PROJECT_DIR="$fixture" $run "$hooks/$guard" <<<"$json" >/dev/null 2>&1 || got=block
   if [[ $got != "$want" ]]; then
     failures=$((failures + 1))
-    printf 'FAIL want=%s got=%s by %s: %s\n' "$want" "$got" "$guard" "$json"
+    printf 'FAIL want=%s got=%s by %s: %s\n' "$want" "$got" "$guard" "$(jq -c . <<<"$json")"
   fi
 }
 
@@ -480,6 +480,325 @@ for entry in '!2001:db8::/32' '!203.0.113.*' '*example.com' 'example.*' '*.foo*.
     printf 'FAIL scope-guard accepts the entry %s\n' "$entry"
   fi
 done
+
+# Domains shared by many customers: only the hosts scope.txt lists, for every tool.
+# Until here there was no closed-domains.txt, which is optional.
+printf '%s\n' '*.prog.test' mine.shared.test '!status.shared.test' market.test \
+  >"$fixture/scope.txt"
+closed="$fixture/.claude/hooks/closed-domains.txt"
+printf '%s\n' '# comment' 'shared.test # note' 'read docs.shared.test' market.test \
+  'option shared-cli --site shared.test' 'option shared-cli -s shared.test' >"$closed"
+for call in 'sftp -P 22 me@%s' 'ftp %s' 'lftp -u me sftp://%s' 'scp x me@%s:/x' 'ssh %s' \
+  'openssl s_client -connect %s:443' 'aws s3 ls --endpoint-url https://%s' 'dig %s' \
+  'python3 x.py --host=%s' 'some-new-tool %s' 'git clone https://%s/x.git' \
+  'git remote add x me@%s:x.git' 'echo ls | sftp me@%s' 'H=%s; sftp "$H"' \
+  'for h in %s; do sftp "$h"; done' 'timeout 5 sftp %s' 'bash -c "sftp %s"' \
+  'nix develop -c sftp %s' 'curl -s https://%s/' 'subfinder -d %s' 'gau %s' \
+  'exec 3<>/dev/tcp/%s/443' 'echo "$(sftp %s)"' 'bash probe.sh %s' 'sftp "%s'; do
+  # shellcheck disable=SC2059
+  for host in acme.shared.test ACME.Shared.Test a.b.shared.test docs.shared.test; do
+    expect block - "$(printf "$call" "$host")"
+  done
+  # shellcheck disable=SC2059
+  expect allow - "$(printf "$call" mine.shared.test)"
+done
+expect block - $'python3 - <<\'EOF\'\nconnect("acme.shared.test", 22)\nEOF'
+expect block - $'sftp me@acme.sha\\\nred.test'
+expect block - 'sftp acme.sha""red.test'
+expect block - 'sftp "$x.shared.test"'
+expect block - 'sftp "${x}.shared.test"'
+expect block - 'curl -s https://mine.shared.test/ -H "Host: acme.shared.test"'
+expect block - 'shared-cli config set --site acme'
+expect block - 'shared-cli --site=acme ls'
+expect block - 'shared-cli ls --site acme.shared.test'
+expect allow - 'shared-cli config set --site mine'
+expect allow - 'shared-cli ls'
+expect allow - 'other-cli --site acme'
+# an option of one letter counts only on the tool's own command
+expect block - 'shared-cli ls -s acme'
+expect block - 'shared-cli ls -s=acme'
+expect block - 'shared-cli ls -s acme.shared.test'
+expect block - 'timeout 5 shared-cli ls -s "acme"'
+expect block - 'npx @shared-cli/cli@latest ls -s acme'
+expect block - 'npx shared-cli ls -s acme'
+expect block - 'echo "$(shared-cli ls -s acme)"'
+expect allow - 'shared-cli ls -s mine'
+expect allow - 'shared-cli -s'
+expect allow - 'npm install -s shared-cli'
+expect allow - 'curl -s -o shared-cli.html https://mine.shared.test/shared-cli'
+expect allow - 'curl -s https://mine.shared.test/ | sort -s -o shared-cli.txt'
+# a closed domain whose own name is in scope: usable itself, but its hosts are not listed
+expect allow - 'curl -s https://market.test/'
+expect allow - 'gau market.test'
+expect block - 'dig +short acme.market.test'
+expect block - 'subfinder -silent -all -d market.test -o x.txt'
+expect block - 'timeout 60 subfinder -d prog.test,Market.test'
+expect block - 'gau --subs --o x.txt market.test'
+expect block - 'dnsx -d market.test -w words.txt -rl 5'
+browse allow WebFetch '{"url":"https://market.test/items/1"}'
+browse block WebFetch '{"url":"https://acme.market.test/"}'
+# listing the hosts of the domain, whatever the host asked for
+expect block - 'subfinder -silent -all -d shared.test -o x.txt'
+expect block - 'subfinder -d prog.test,shared.test'
+expect block - 'subfinder -dL domains.txt'
+expect block - 'echo prog.test | subfinder'
+expect block - 'gau --subs shared.test'
+expect block - 'gau < domains.txt'
+expect block - 'dnsx -d shared.test -w words.txt -rl 5'
+expect allow - 'subfinder -silent -all -d prog.test -o x.txt'
+expect allow - 'gau --subs --o x.txt prog.test'
+expect allow - 'subfinder -h'
+# text and files may name them, and other domains are not affected
+expect allow - 'grep -rn acme.shared.test notes.md | sort | head'
+expect allow - 'echo "acme.shared.test is a customer" >> notes.md'
+expect allow - 'git commit -m "acme.shared.test is a customer"; git push origin main'
+expect allow - 'bash .claude/hooks/scope-guard --filter < names.txt | grep -v acme.shared.test'
+expect allow - 'sftp me@my-server.example'
+expect allow - 'sftp me@acme.notshared.test'
+expect allow - 'sftp acme.shared.test.example'
+expect allow - 'curl -s https://a.prog.test/ -d "email=security@shared.test"'
+expect allow - 'git clone https://github.com/shared-test/shared-cli'
+expect allow - 'npm install shared.test'
+expect allow - 'pip install Shared.Test==1.2'
+expect block - 'npm install https://shared.test/x.tgz'
+expect block - 'npm install --registry=https://acme.shared.test/ x'
+# pages: the same, except that `read` hosts may be opened
+for tool in WebFetch mcp__firefox__navigate_page mcp__chromium-b__navigate_page \
+  mcp__claude-in-chrome__navigate mcp__claude_ai_Firecrawl__firecrawl_scrape \
+  mcp__some_browser__open; do
+  for url in https://acme.shared.test/ https://shared.test/ https://status.shared.test/ \
+    https://x.docs.shared.test/; do
+    browse block "$tool" "$(jq -n --arg u "$url" '{url:$u}')"
+  done
+  for url in https://docs.shared.test/x https://mine.shared.test/x https://a.prog.test/ \
+    https://notshared.test/ https://unrelated.example/; do
+    browse allow "$tool" "$(jq -n --arg u "$url" '{url:$u}')"
+  done
+done
+browse block mcp__firefox__evaluate_script '{"function":"() => fetch(\"//acme.shared.test/\")"}'
+browse block mcp__firefox__evaluate_script '{"function":"() => fetch(`https://${x}.shared.test/`)"}'
+browse allow mcp__firefox__fill '{"value":"security@shared.test"}'
+browse block mcp__claude_ai_Firecrawl__firecrawl_scrape '{"url":"acme.shared.test/x"}'
+browse allow mcp__claude_ai_Firecrawl__firecrawl_search '{"query":"site:shared.test api docs"}'
+browse allow mcp__some_server__save_note '{"text":"acme.shared.test is a customer"}'
+guarded block scope-guard '{"tool_name":"Monitor","tool_input":{"ws":{"url":"wss://acme.shared.test/"}}}'
+guarded block scope-guard '{"tool_name":"mcp__burp__send_http1_request","tool_input":{"targetHostname":"acme.shared.test"}}'
+guarded block scope-guard '{"tool_name":"mcp__burp__send_http1_request","tool_input":{"targetHostname":"docs.shared.test"}}'
+# the domain or the host in a variable, or in a command inside text
+expect block - 'D=shared.test; for s in ftp api; do dig +short "$s.$D"; sleep 1; done'
+expect block - 'SITE=acme; DOMAIN="shared.test"; sftp "me@$SITE.$DOMAIN"'
+expect block - 'export D=shared.test; curl -s "https://acme.$D/"'
+expect block - 'for d in prog.test shared.test; do dig +short "acme.$d"; done'
+expect block - 'D=prog.test; subfinder -d $D -o x.txt'
+expect block - 'subfinder -d "$(head -1 domains.txt)"'
+expect block - 'cat domains.txt | xargs -n1 subfinder -d'
+expect allow - 'subfinder -d prog.test -o "$OUT"'
+expect allow - 'sort -u a.txt | head; subfinder -d prog.test'
+expect allow - 'D=prog.test; dig +short "a.$D"'
+expect block - 'URL=https://acme.shared.test/x.git; git clone "$URL"'
+expect allow - 'MSG="acme.shared.test is a customer"; git commit -m "$MSG"'
+expect block - 'echo "IP: `dig +short acme.shared.test`"'
+expect block - 'read -r ip <<< "$(dig +short acme.shared.test)"; echo $ip'
+expect block - $'cat <<EOF > notes.md\nIP: $(dig +short acme.shared.test)\nEOF'
+expect allow - $'cat <<\'EOF\' > notes.md\nIP: $(dig +short acme.shared.test)\nEOF'
+expect block - 'echo "banner: $(ssh -o "StrictHostKeyChecking no" acme.shared.test)"'
+expect allow - 'git commit -m "refuse `acme.shared.test` in every tool"'
+expect block - 'awk '\''BEGIN{system("dig +short acme.shared.test")}'\'
+expect block - 'bash probe.sh --host acme.shared.test -c echo'
+expect allow - 'bash -o pipefail -c "grep acme.shared.test notes.md | head"'
+# the option that names a site, however the tool is started
+expect block - './shared-cli_linux_amd64 --site acme ls'
+expect block - 'docker run --rm shared/shared-cli --site acme ls'
+expect block - 'jq . <<< "$(shared-cli --site acme ls)"'
+expect block - $'echo $\'it\\\'s\'; shared-cli --site acme ls'
+expect allow - 'git commit -m "document shared-cli --site acme"'
+# addresses that are encoded, or not where the request goes
+expect allow - 'curl -s "https://mine.shared.test/login?to=https%3A%2F%2Fmine.shared.test%2Fhome"'
+expect block - 'curl -s "https://mine.shared.test/login?to=https%3A%2F%2Facme.shared.test%2Fhome"'
+expect allow - 'printf "mine.shared.test\na.prog.test\n" | sort | xargs -n1 dig +short'
+expect allow - 'curl -s https://mine.shared.test/ -H "Origin: https://evil.shared.test"'
+expect allow - $'# not acme.shared.test\ndig +short mine.shared.test'
+expect allow - 'du -sh recon/docs.shared.test; tar czf docs.tgz recon/docs.shared.test'
+expect allow - 'python3 -m pip install Shared.Test'
+expect allow - 'composer require shared.test/shared-php-sdk'
+for tool in WebFetch mcp__firefox__navigate_page mcp__claude_ai_Firecrawl__firecrawl_scrape; do
+  browse allow "$tool" '{"url":"https://mine.shared.test/login?to=https%3A%2F%2Fmine.shared.test"}'
+  browse allow "$tool" '{"url":"https://reader.example/https://docs.shared.test/x"}'
+  browse allow "$tool" '{"url":"https://hosting.example/shared.test/readme"}'
+  browse block "$tool" '{"url":"https://reader.example/https://acme.shared.test/x"}'
+  browse block "$tool" '{"url":"https://names.example/?q=%25.shared.test"}'
+  browse block "$tool" '{"url":"https://acme.shared.test\\@docs.shared.test/"}'
+done
+# Firecrawl opening what it finds by itself
+fire() { browse "$1" "mcp__Firecrawl__firecrawl_$2" "$3"; }
+fire allow search '{"query":"site:shared.test api","includeDomains":["docs.shared.test"]}'
+fire allow search '{"query":"shared.test api"}'
+fire allow crawl '{"url":"https://mine.shared.test/docs","scrapeOptions":{"formats":["markdown"]}}'
+fire allow map '{"url":"https://mine.shared.test/","includeSubdomains":false}'
+fire allow map '{"url":"https://a.prog.test/"}'
+fire allow batch_create '{"ops":[{"op":"scrape","urls":["https://docs.shared.test/a"]}]}'
+fire allow batch_create '{"ops":[{"op":"pipe","query":"sftp","includeDomains":["prog.test"]}]}'
+fire block search '{"query":"site:shared.test api","scrapeOptions":{"formats":["markdown"]}}'
+fire block batch_create '{"ops":[{"op":"pipe","query":"login","includeDomains":["shared.test"]}]}'
+fire block batch_create '{"ops":[{"op":"scrape","urls":["https://acme.shared.test/a"]}]}'
+fire block crawl '{"url":"https://mine.shared.test/docs","allowSubdomains":true}'
+fire block map '{"url":"https://mine.shared.test/"}'
+fire block agent '{"prompt":"summarise the pages on acme.shared.test"}'
+fire block scrape '{"url":"https://docs.shared.test/","actions":[{"script":"fetch(\"//acme.shared.test\")"}]}'
+browse block mcp__some-devtools__evaluate_script '{"function":"() => fetch(\"//acme.shared.test/\")"}'
+browse allow mcp__some-devtools__evaluate_script '{"function":"() => fetch(\"//mine.shared.test/\")"}'
+for key in startUrls base_url link server hosts apiUrl hostOverride; do
+  browse block mcp__some_server__run "$(jq -n --arg k "$key" '{($k):"acme.shared.test"}')"
+done
+browse allow mcp__some_server__run '{"excludeDomains":["shared.test"]}'
+# the name in a Burp request picks the site, whatever address it is sent to
+name_in() { # <allow|block> <tool> <tool_input without the target>
+  guarded "$1" traffic-guard "$(jq -n --arg t "mcp__burp__$2" --argjson i "$3" \
+    '{tool_name:$t,tool_input:($i + {targetHostname:"mine.shared.test"})}')"
+}
+for tool in send_http1_request create_repeater_tab send_to_intruder; do
+  name_in allow "$tool" '{"content":"GET / HTTP/1.1\r\nHost: mine.shared.test\r\n\r\n"}'
+  name_in allow "$tool" '{"content":"GET /?u=https://acme.shared.test HTTP/1.1\r\nHost: mine.shared.test\r\nOrigin: https://acme.shared.test\r\n\r\nacme.shared.test"}'
+  name_in block "$tool" '{"content":"GET / HTTP/1.1\r\nHost: acme.shared.test\r\n\r\n"}'
+  name_in block "$tool" '{"content":"GET / HTTP/1.1\\r\\nHost: acme.shared.test:443\\r\\n\\r\\n"}'
+  name_in block "$tool" '{"content":"GET https://acme.shared.test/ HTTP/1.1\r\nHost: mine.shared.test\r\n\r\n"}'
+done
+name_in allow send_http2_request '{"pseudoHeaders":{":authority":"mine.shared.test"},"headers":{}}'
+name_in block send_http2_request '{"pseudoHeaders":{":authority":"acme.shared.test"},"headers":{}}'
+name_in block send_http2_request '{"pseudoHeaders":{},"headers":{"host":"docs.shared.test"}}'
+# A long word must not make the guard slow: a hook that runs out of time blocks nothing.
+total=$((total + 1))
+if ! jq -n --arg c "some-tool $(printf '%0100000d' 0)" '{tool_name:"Bash",tool_input:{command:$c}}' |
+  CLAUDE_PROJECT_DIR="$fixture" timeout 10 python3 -I "$hooks/traffic-guard"; then
+  failures=$((failures + 1))
+  echo 'FAIL traffic-guard is slow, or refuses, on a long word'
+fi
+# a line that cannot be read stops everything
+for line in '*.shared.test' 'shared' 'open docs.shared.test' 'option shared-cli --site' \
+  'option shared-cli --site sharde.test'; do
+  printf '%s\n' shared.test "$line" >"$closed"
+  expect block - 'sftp me@my-server.example'
+done
+rm "$closed"
+
+# Gaps found in the review of December 2026.
+printf '%s\n' '*.prog.test' '!no.prog.test' >"$fixture/scope.txt"
+# a "!" host in a spelling that a browser or a resolver undoes
+for url in 'https://no.prog.test\@a.prog.test/' 'https://no%2Eprog.test/' 'https://%6eo.prog.test/' \
+  'https://ｎo.prog.test/' 'https://no。prog.test/' 'https://no．prog.test/' \
+  $'https://n\u00ado.prog.test/' $'https://no.pr\tog.test/' $'https://no.pr\nog.test/'; do
+  for tool in WebFetch mcp__chromium__navigate_page mcp__claude_ai_Firecrawl__firecrawl_scrape; do
+    browse block "$tool" "$(jq -n --arg u "$url" '{url:$u}')"
+  done
+done
+browse block mcp__chromium__evaluate_script '{"function":"() => fetch(\"https://no%2Eprog.test/\")"}'
+expect block - 'curl -s https://no%2Eprog.test/'
+expect block - 'curl -s no%2Eprog.test/'
+expect block - 'curl -s ｎo.prog.test'
+expect block - 'httpx -u no%2eprog.test -rl 5 -t 5'
+expect allow - 'curl -s a.prog.test/caf%C3%A9'
+expect allow - "curl -s https://a.prog.test/ -w '%{http_code}' -o ./résumé.pdf"
+browse block mcp__some_server__fetch '{"urls":["https://no.pr\tog.test/"]}'
+expect allow - "printf 'https://%s/\n' a.prog.test"
+browse allow WebFetch '{"url":"https://ja.wikipedia.org/wiki/日本"}'
+browse allow WebFetch '{"url":"https://a.prog.test/a%2Eb?q=%20x"}'
+LC_ALL=C browse block WebFetch '{"url":"https://no。prog.test/"}'
+LC_ALL=C.UTF-8 browse block WebFetch '{"url":"https://no。prog.test/"}'
+# ... or without a URL
+expect block - 'git clone git@no.prog.test:x/y.git'
+expect block - 'git -C src remote add origin git@no.prog.test:x/y.git'
+expect block - 'git ls-remote no.prog.test:x/y.git'
+expect block - 'exec 3<>/dev/tcp/no.prog.test/443'
+expect block - 'cat < /dev/tcp/no.prog.test/80'
+expect block - 'echo x > /dev/udp/no.prog.test/53'
+expect block - 'lynx -dump no.prog.test'
+expect block - 'w3m no.prog.test'
+expect block - 'glab api projects/1 --hostname no.prog.test'
+expect block - 'GH_HOST=no.prog.test gh api user'
+expect allow - 'git clone git@github.com:x/y.git'
+expect allow - 'git commit -m "no.prog.test is excluded"'
+expect allow - 'git log --grep no.prog.test'
+expect allow - 'exec 3<>/dev/tcp/127.0.0.1/8080'
+# the name in a Burp request picks the site, also when that is a "!" host
+excluded_name() { # <allow|block> <tool> <tool_input without the target>
+  guarded "$1" scope-guard "$(jq -n --arg t "mcp__burp__$2" --argjson i "$3" \
+    '{tool_name:$t,tool_input:($i + {targetHostname:"a.prog.test"})}')"
+}
+for tool in send_http1_request create_repeater_tab send_to_intruder; do
+  excluded_name allow "$tool" '{"content":"GET / HTTP/1.1\r\nHost: a.prog.test\r\n\r\n"}'
+  excluded_name allow "$tool" '{"content":"POST / HTTP/1.1\r\nHost: a.prog.test\r\n\r\nHost: no.prog.test"}'
+  excluded_name allow "$tool" '{"content":"GET / HTTP/1.1\r\nHost: poison.example\r\n\r\n"}'
+  excluded_name block "$tool" '{"content":"GET / HTTP/1.1\r\nHost: no.prog.test\r\n\r\n"}'
+  excluded_name block "$tool" '{"content":"GET / HTTP/1.1\nhost:no.prog.test:443\n\n"}'
+  excluded_name block "$tool" '{"content":"GET / HTTP/1.1\\r\\nHost: no.prog.test\\r\\n\\r\\n"}'
+  excluded_name block "$tool" '{"content":"GET / HTTP/1.1\r\nHo\\rst: no.prog.test\r\n\r\n"}'
+  excluded_name block "$tool" '{"content":"GET / HTTP/1.1\r\nHost: a.prog.test\r\nHost: no.prog.test\r\n\r\n"}'
+  excluded_name block "$tool" '{"content":"GET https://no.prog.test/ HTTP/1.1\r\nHost: a.prog.test\r\n\r\n"}'
+done
+for tool in send_http2_request create_repeater_tab_http2; do
+  excluded_name allow "$tool" '{"pseudoHeaders":{":authority":"a.prog.test"},"headers":{"x":"no.prog.test"}}'
+  excluded_name block "$tool" '{"pseudoHeaders":{":authority":"no.prog.test"},"headers":{}}'
+  excluded_name block "$tool" '{"pseudoHeaders":{"authority":"no.prog.test"},"headers":{}}'
+  excluded_name block "$tool" '{"pseudoHeaders":{},"headers":{"Host":"no.prog.test"}}'
+done
+# the rule files, written by something other than the shell
+expect block - "python3 -c 'open(\"scope.txt\",\"a\").write(\"*\")'"
+expect block - "python3 -c 'open(\".claude/hooks/non-target-hosts.txt\",\"a\").write(\"*\")'"
+expect block - $'python3 - <<\'EOF\'\nopen("scope.txt", "a").write("*")\nEOF'
+expect block - $'python3 <<EOF\nopen("rate-limit.txt", "w").write("500")\nEOF'
+expect block - "node -e 'require(\"fs\").writeFileSync(\"program.md\",\"\")'"
+expect block - "perl -pi -e 's/5/500/' rate-limit.txt"
+expect block - 'nix develop -c python3 -c "open(\"scope.txt\",\"w\")"'
+expect block - 'dd if=x of=scope.txt'
+expect block - 'curl -s https://github.com/x/y -o scope.txt'
+expect block - 'sort -u x -o .claude/hooks/non-target-hosts.txt'
+expect block - 'echo "*" | sponge scope.txt'
+expect block - 'patch scope.txt x.diff'
+expect allow - 'python3 tools/browsers.py status'
+expect allow - 'python3 -I .claude/hooks/traffic-guard --required-headers'
+expect allow - "python3 -c 'print(1)' > notes.md"
+expect allow - 'dd if=scope.txt of=copy.txt'
+expect allow - $'cat > notes.md <<\'EOF\'\npython3 writes no scope.txt\nEOF'
+# an agent of its own, which may start where no guard runs
+expect block - 'cd /tmp && claude -p "scan it"'
+expect block - 'claude -p x --setting-sources user'
+expect block - 'env -C /tmp claude --print x'
+expect block - 'nix run nixpkgs#claude-code -- -p x'
+expect block - 'opencode run "scan it"'
+expect block - 'nohup codex exec x &'
+expect allow - 'claude --version'
+expect allow - 'claude mcp list'
+expect allow - 'command -v claude opencode'
+# containers that get at the rest of the machine
+expect block - 'docker run -v /:/host alpine true'
+expect block - 'docker run --rm -v=/:/host:ro alpine true'
+expect block - 'podman run --volume /etc:/e alpine true'
+expect block - 'docker run --mount type=bind,source=/,target=/host alpine true'
+expect block - 'docker run -v /run/docker.sock:/s alpine true'
+expect block - 'docker run --privileged alpine true'
+expect block - 'docker run -v "$HOME:/h" alpine true'
+expect allow - 'docker run --rm -v "$PWD:/src" semgrep/semgrep semgrep --version'
+expect allow - 'docker run --rm -v ./src:/src alpine ls /src'
+expect allow - 'docker ps'
+# redirects on the same host
+expect block - 'httpx -l good.txt -rl 5 -t 5 -fhr'
+expect block - 'httpx -l good.txt -rl 5 -t 5 -follow-host-redirects'
+expect block - 'nuclei -u https://a.prog.test -t x.yaml -rl 5 -c 5 -etags dos -fhr'
+# without scope.txt nothing says which hosts are excluded
+mv "$fixture/scope.txt" "$fixture/scope.away"
+browse block WebFetch '{"url":"https://no.prog.test/"}'
+expect block - 'curl -s https://github.com/x/y'
+expect allow - 'ls'
+ln -s /nowhere/scope.txt "$fixture/scope.txt"
+browse block mcp__firefox__navigate_page '{"url":"https://no.prog.test/"}'
+mv "$fixture/scope.away" "$fixture/scope.txt"
+# a guard that hangs has to block
+total=$((total + 1))
+if ! jq -e '[.hooks.PreToolUse[].hooks[]] | length > 0 and all(.onFailure == "block" and .timeout > 0)' \
+  "$hooks/../settings.json" >/dev/null; then
+  failures=$((failures + 1))
+  echo 'FAIL settings.json lets a call through when a guard runs out of time'
+fi
 
 printf '%d checks, %d failed\n' "$total" "$failures"
 ((failures == 0))

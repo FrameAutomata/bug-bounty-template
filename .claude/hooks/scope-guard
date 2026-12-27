@@ -6,6 +6,11 @@
 # "!": no URL in any command, WebFetch, Monitor or browser call may name one, nor
 # may a bare host in a command that connects somewhere (contact_re, runner_re) or
 # an address handed to any other MCP server.
+#
+# closed-domains.txt names domains whose hosts belong to many customers. WebFetch,
+# Monitor, the browsers and other MCP servers may use a host under one only when
+# scope.txt lists it; traffic-guard holds shell commands to the same rule.
+#
 # Exit 2 blocks the call and shows Claude the reason; exit 0 hands the call
 # back to the normal permission rules.
 #
@@ -30,6 +35,7 @@ command -v jq >/dev/null || block "jq is not on PATH; failing closed"
 project="${CLAUDE_PROJECT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 scope_file="$project/scope.txt"
 non_target_file="$project/.claude/hooks/non-target-hosts.txt"
+closed_file="$project/.claude/hooks/closed-domains.txt"
 
 # What may come before a tool's name. `#name` and `#set.name` are the flake
 # attributes `nix run` takes.
@@ -41,7 +47,11 @@ scanner_re="$edge"'(httpx|nuclei|ffuf|katana|arjun|dnsx|dalfox|sqlmap|feroxbuste
 runner_re="$edge"'(python[0-9.]*|node|deno|bun|ruby|perl|php)([[:space:]]|$)'
 # Other commands that connect somewhere, or that run a tool not listed here. They
 # have uses besides testing, so only "!" hosts are refused to them.
-contact_re="$edge"'(ssh|scp|sftp|rsync|openssl|gnutls-cli|ping|ping6|traceroute|tracepath|mtr|socat|ftp|lftp|websocat|wscat|grpcurl|psql|mysql|redis-cli|smbclient|ldapsearch|dig|nslookup|whois|subfinder|gau|interactsh-client|testssl(\.sh)?|sslscan|whatweb|uvx|npx|bunx|pipx|uv|nix)([[:space:]]|$)'
+contact_re="$edge"'(ssh|scp|sftp|rsync|openssl|gnutls-cli|ping|ping6|traceroute|tracepath|mtr|socat|ftp|lftp|websocat|wscat|grpcurl|psql|mysql|redis-cli|smbclient|ldapsearch|dig|nslookup|whois|subfinder|gau|interactsh-client|testssl(\.sh)?|sslscan|whatweb|lynx|w3m|links|elinks|gh|glab|uvx|npx|bunx|pipx|uv|nix)([[:space:]]|$)'
+# git connects for these only: a commit message may name any host. The shell connects
+# by itself through /dev/tcp.
+git_remote_re="$edge"'git[[:space:]]([^;&|]*[[:space:]])?(archive|clone|fetch|ls-remote|pull|push|remote|submodule)([[:space:]]|$)'
+dev_re='/dev/(tcp|udp)/'
 
 url_re='[A-Za-z][A-Za-z0-9+.-]*://[^][:space:]"'"'"'<>`|;&()]+'
 # What a browser takes for a web address, and the one form url_re reads the same.
@@ -75,8 +85,9 @@ file_ext='txt|json|jsonl|html?|xml|ya?ml|csv|tsv|log|out|sarif|conf|cfg|ini|toml
 # call, and a $(...) around it would fork each time.
 normalize() {
   local h="${1,,}"
+  h="${h//[$'\t\r\n']/}"  # browsers drop these from an address
   h="${h#*://}"
-  h="${h%%[/?#]*}"
+  h="${h%%[/?#\\]*}"  # browsers and fetchers read a `\` as a `/`
   h="${h##*@}"
   if [[ $h == \[* ]]; then
     h="${h#\[}"
@@ -85,6 +96,14 @@ normalize() {
     h="${h%%:*}"
   fi
   REPLY="${h%.}"
+}
+
+# True when the host $1, as normalize gives it, is written so that a browser or a
+# resolver reads another name: %2E for a dot, wide letters, invisible characters. The
+# text $1 may also be a word that starts with a host.
+odd_host() {
+  local h=${1%%[/?#\\]*}
+  [[ $h == *[![:ascii:]]* || $h =~ %[0-9A-Fa-f][0-9A-Fa-f] ]]
 }
 
 # Sets REPLY to the IPv4 address $1 as a number; fails when $1 is not one.
@@ -155,6 +174,30 @@ load() {
   done <"$1"
 }
 
+# Entries of closed-domains.txt go to `closed`, and its `read` entries to `readable`.
+# Its `option` lines are for traffic-guard, which reads them itself.
+load_closed() {
+  local line
+  local -a words=()
+  [[ -r $closed_file ]] || return 0
+  while IFS= read -r line || [[ -n $line ]]; do
+    read -ra words <<<"${line%%#*}" || true
+    case ${#words[@]}:${words[0]:-} in
+      0:* | 4:option) continue ;;
+      2:read) line=${words[1],,} ;;
+      1:*) line=${words[0],,} ;;
+      *) line='' ;;
+    esac
+    if [[ ! $line =~ ^([a-z0-9-]+\.)+[a-z0-9-]+$ ]]; then
+      unsupported+=("closed-domains.txt has a line this guard cannot read: ${words[*]}.")
+    elif ((${#words[@]} == 2)); then
+      readable+=("$line")
+    else
+      closed+=("$line")
+    fi
+  done <"$closed_file"
+}
+
 # In api-*.example.com the `*` stands for part of one label. With `across=1`, used
 # for "!" entries, it may span dots too: excluding too much is the safe mistake.
 across=0
@@ -188,9 +231,15 @@ in_scope=()
 out_of_scope=()
 non_target=()
 non_target_ignored=()
+closed=()
+readable=()
 load_scope() {
+  # Read as empty, a missing file would exclude nothing.
+  [[ -f $scope_file && -r $scope_file ]] ||
+    block "scope.txt is missing or cannot be read, so nothing says which hosts are excluded. Ask the user."
   load "$scope_file" in_scope out_of_scope
   load "$non_target_file" non_target non_target_ignored
+  load_closed
   scope_loaded=1
   ((${#unsupported[@]} == 0)) || block "in the scope files, ${unsupported[0]} The user changes the file."
 }
@@ -198,9 +247,74 @@ load_scope() {
 check_excluded() {
   ((scope_loaded)) || load_scope
   normalize "$1"
+  if odd_host "$REPLY"; then
+    block "$2: write the host $REPLY in plain letters, without % codes. A name with other letters has a form that starts with xn--."
+  fi
   if excluded "$REPLY"; then
     block "$2: $REPLY is marked out of scope in scope.txt. Do not test it, and do not rephrase the call to get past this check."
   fi
+}
+
+# True when the host $1 is at or under a closed domain, which goes to REPLY, and
+# scope.txt does not list it.
+in_closed() {
+  local d
+  for d in "${closed[@]}"; do
+    if [[ $1 == "$d" || $1 == *."$d" ]]; then
+      if matches_any "$1" "${in_scope[@]}"; then return 1; fi
+      REPLY=$d
+      return 0
+    fi
+  done
+  return 1
+}
+
+# For the tools that open pages, which may also read the `read` hosts.
+check_closed() {
+  [[ -r $closed_file ]] || return 0
+  ((scope_loaded)) || load_scope
+  normalize "$1"
+  local host=$REPLY domain
+  if in_closed "$host"; then
+    domain=$REPLY
+    matches_any "$host" "${readable[@]}" ||
+      block "$2: $host is not in scope.txt, and under $domain any other host may be somebody else's site. Do not open it, and do not rephrase the call to get past this check."
+  fi
+}
+
+# Every host under a closed domain in the text $1, however it is written: fetch("//host"),
+# or an address inside another one. The domain itself does not count, because its name may
+# be the company's.
+check_closed_names() {
+  local -a names=()
+  local n re
+  [[ -r $closed_file ]] || return 0
+  ((scope_loaded)) || load_scope
+  re=$(IFS='|' && printf '%s' "${closed[*]//./\\.}")
+  mapfile -t names < <(sed -E 's/%(25)*[0-9A-Fa-f]{2}|\\[nrt]/ /g' <<<"$1" |
+    grep -oE '[A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+)+' | grep -iE "\.($re)$" | sort -u || true)
+  for n in "${names[@]}"; do
+    check_closed "$n" "$2"
+  done
+}
+
+# Firecrawl can open pages that the call does not name: those that a search finds, and
+# those on other subdomains during a crawl or a map, where that is the default.
+check_firecrawl() {
+  local wide n
+  [[ -r $closed_file ]] || return 0
+  ((scope_loaded)) || load_scope
+  wide=$(jq -r '(.tool_name | test("map$")) as $map | .tool_input | .. | objects
+    | if .allowSubdomains == true or .includeSubdomains == true
+        or ($map and has("url") and .includeSubdomains != false) then .url // empty
+      elif has("query") and (has("scrapeOptions") or has("scrapeTop") or .op == "pipe")
+        then .query, (.includeDomains // [] | .[])
+      else empty end | strings' <<<"$input")
+  for n in "${closed[@]}"; do
+    if grep -qiE "(^|[^A-Za-z0-9_-])${n//./\\.}([^A-Za-z0-9_.-]|\.?$)" <<<"$wide"; then
+      block "$tool: this call opens pages that it finds by itself, and under $n they may be somebody else's site. Keep the call to one host, or open pages by their address."
+    fi
+  done
 }
 
 # Every name or IPv4 address in the text $1, however it is written: user@host:22,
@@ -210,7 +324,7 @@ check_names() {
   ((${#out_of_scope[@]})) || return 0
   local -a names=()
   local n
-  mapfile -t names < <(grep -oE '[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+' <<<"$1" | sort -u || true)
+  mapfile -t names < <(LC_ALL=C grep -oE '[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+' <<<"$1" | sort -u || true)
   for n in "${names[@]}"; do
     check_excluded "$n" "$2"
   done
@@ -290,11 +404,13 @@ check_command() {
   # pipeline stages that connect somewhere, so that `grep no.example.com` passes.
   if ((runner)); then
     check_names "$plain" "$2"
-  elif ((fetcher || scanner)) || [[ $plain =~ $contact_re ]]; then
+  elif ((fetcher || scanner)) ||
+    [[ $plain =~ $contact_re || $plain =~ $git_remote_re || $plain =~ $dev_re ]]; then
     mapfile -t stages <<<"${plain//$stage_breaks/$'\n'}"
     rest=""
     for stage in "${stages[@]}"; do
-      if [[ $stage =~ $fetch_re || $stage =~ $scanner_re || $stage =~ $contact_re ]]; then
+      if [[ $stage =~ $fetch_re || $stage =~ $scanner_re || $stage =~ $contact_re ||
+        $stage =~ $git_remote_re || $stage =~ $dev_re ]]; then
         rest+=$stage$'\n'
       fi
     done
@@ -332,6 +448,8 @@ check_command() {
       if [[ $t == -*=* ]]; then prev=${t%%=*} t=${t#*=}; fi
       if [[ $t == *://* ]]; then
         continue
+      elif [[ $t != -* ]] && odd_host "$t"; then
+        block "$2: write the host in $u in plain letters, without % codes. If it is a file, write it as ./$u"
       elif [[ $t =~ $range_re ]]; then
         check_range "$t" "$2" "$allow_nt"
       elif [[ $t =~ $v6range_re ]]; then
@@ -399,6 +517,18 @@ if [[ ${1:-} == --list ]]; then
   exit 0
 fi
 
+# `scope-guard --closed < names` prints each name, one per line, that is under a closed
+# domain and not in scope.txt, followed by that domain. traffic-guard uses it.
+if [[ ${1:-} == --closed ]]; then
+  load_scope
+  while IFS= read -r line || [[ -n $line ]]; do
+    normalize "$line"
+    host=$REPLY
+    if in_closed "$host"; then printf '%s %s\n' "$host" "$REPLY"; fi
+  done
+  exit 0
+fi
+
 input="$(cat)"
 tool="$(jq -r '.tool_name // empty' <<<"$input")"
 arg() { jq -r ".tool_input.$1 // empty" <<<"$input"; }
@@ -410,9 +540,19 @@ check_addresses() {
   mapfile -t found < <(jq -r '.tool_input | .. | objects | to_entries[]
     | select(.key | ascii_downcase | IN("url", "urls", "uri", "href", "host",
         "hostname", "domain", "domains", "target"))
-    | .value | if type == "array" then .[] else . end | strings' <<<"$input")
+    | .value | if type == "array" then .[] else . end | strings
+    | gsub("[\t\r\n]"; "")' <<<"$input")
   for a in "${found[@]}"; do
     check_excluded "$a" "$tool"
+  done
+  # For closed domains also startUrls, base_url, server and the like. A list of domains
+  # to search in opens nothing.
+  mapfile -t found < <(jq -r '.tool_input | .. | objects | to_entries[]
+    | select(.key | test("(ur[il]|href|domain|server|link|target)s?$|host"; "i")
+        and (test("^(in|ex)clude"; "i") | not))
+    | .value | if type == "array" then .[] else . end | strings' <<<"$input")
+  for a in "${found[@]}"; do
+    check_closed "$a" "$tool"
   done
 }
 
@@ -424,6 +564,22 @@ case $tool in
     elif [[ $tool == *send_* || $tool == *repeater* || $tool == *intruder* ]]; then
       block "$tool: no targetHostname in the call; failing closed"
     fi
+    # The name in a request picks the site, whatever address it is sent to: the Host
+    # header, HTTP/2's :authority, or a whole URL in the request line. The extension
+    # reads a written-out \n as a line break and drops \r, written out or not.
+    names=$(jq -r '.tool_input
+      | (.content | strings | gsub("\\\\n"; "\n") | gsub("\\\\r|\r"; "")
+          | split("\n\n")[0] // "" | split("\n")
+          | (.[0] // "" | capture("^\\s*\\S+\\s+(?<at>\\w+://\\S+)").at),
+            (.[1:][] | capture("^\\s*host\\s*:(?<at>.*)$"; "i").at)),
+        (.headers, .pseudoHeaders | objects | to_entries[]
+          | select(.key | ascii_downcase | ltrimstr(":") | IN("host", "authority"))
+          | .value | strings)' <<<"$input") ||
+      block "$tool: the request cannot be read; failing closed"
+    while IFS= read -r name; do
+      name=${name//[[:space:]]/}
+      [[ -z $name ]] || check_excluded "$name" "$tool"
+    done <<<"$names"
     ;;
 
   mcp__zap__zap_create_context)
@@ -442,7 +598,11 @@ case $tool in
 
   WebFetch)
     url="$(arg url)"
-    [[ -z $url ]] || check_excluded "$url" "WebFetch"
+    if [[ -n $url ]]; then
+      check_excluded "$url" "WebFetch"
+      check_closed "$url" "WebFetch"
+      check_closed_names "$url" "WebFetch"
+    fi
     ;;
 
   Bash)
@@ -451,7 +611,10 @@ case $tool in
 
   Monitor)
     url="$(arg ws.url)"
-    [[ -z $url ]] || check_excluded "$url" "Monitor"
+    if [[ -n $url ]]; then
+      check_excluded "$url" "Monitor"
+      check_closed "$url" "Monitor"
+    fi
     check_command "$(arg command)" "Monitor"
     ;;
 
@@ -464,7 +627,15 @@ case $tool in
     mapfile -t urls < <(jq -r '.tool_input | .. | strings' <<<"$input" | grep -oE "$url_re" || true)
     for u in "${urls[@]}"; do
       check_excluded "$u" "$tool"
+      check_closed "$u" "$tool"
     done
+    if [[ $tool == mcp__*[Ff]irecrawl*__* ]]; then
+      check_closed_names "$(jq -r '.tool_input | .. | objects
+        | .url, .script, .code, .prompt | strings' <<<"$input")" "$tool"
+      check_firecrawl
+    else
+      check_closed_names "$(jq -r '.tool_input | .. | strings' <<<"$input")" "$tool"
+    fi
     # A browser also takes `https:host`, `//host` and `https:///host`, in which
     # no host was found above.
     url="$(arg url)"
@@ -478,6 +649,9 @@ case $tool in
   # checked. A "!" host in the text of a note or a report is no request.
   mcp__*)
     check_addresses
+    if [[ $tool == *evaluate* || $tool == *navigat* || $tool == *browser* ]]; then
+      check_closed_names "$(jq -r '.tool_input | .. | strings' <<<"$input")" "$tool"
+    fi
     ;;
 esac
 
