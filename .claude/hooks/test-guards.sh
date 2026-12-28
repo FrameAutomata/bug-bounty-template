@@ -1230,6 +1230,8 @@ printf 'ok %s -\n' $((now + 900)) >"$home/status"
 stops 'lies in the future' short
 printf 'blocked %s unread-text\n' "$now" >"$home/status"
 stops 'has not been read' short
+printf 'blocked %s reader-off\n' "$now" >"$home/status"
+stops 'Only the user can change that' short
 printf 'blocked %s syncing\n' "$now" >"$home/status"
 stops 'a sync is running' short
 for text in '' ok "ok $now" "ok $now -"$'\n'ok "ok -1 -" "ok $now internal" "blocked $now -" "OK $now -" 'ok 99999999999999 -'; do

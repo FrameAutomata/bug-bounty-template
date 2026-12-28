@@ -123,6 +123,7 @@ load_program() {
       fetch-failed) stop="the last fetch from HackerOne failed. $again" ;;
       unread-text) stop="the program's text changed and has not been read yet. $again" ;;
       reader-failed) stop="the program's text could not be read. $again" ;;
+      reader-off) stop="the program's text is not sent to Claude, because the user or the program is against it. So nobody has read its rules. Only the user can change that." ;;
       *) stop="the last sync ended with an error. $again" ;;
     esac
   else

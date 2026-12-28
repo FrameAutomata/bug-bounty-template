@@ -7,7 +7,7 @@ import unicodedata
 import unittest
 from pathlib import Path
 
-from bounty_scope import assets, reader, rules, state, text
+from bounty_scope import assets, program, reader, rules, state, text
 
 VOCAB = rules.load_vocab()
 WORDS = rules.Words(VOCAB)
@@ -521,6 +521,151 @@ class Approval(unittest.TestCase):
             self.assertNotEqual(self.sha(self.AI, new), before)
         self.assertNotEqual(
             self.sha(self.AI, updates=[update("AI", "We no longer accept AI tools.", 1)]), before)
+
+    def ai(self, policy, *said, **more):
+        """The row on AI tools, when the reader says `said`: (verdict, quote)."""
+        return row(build(snapshot(policy, **more),
+                         methods=[says("ai-tools", *what) for what in said]), "method:ai-tools")
+
+    def test_claims_are_kept_for_each_line(self):
+        """One of two items moves under the other heading, where another one already stands."""
+        tools, agents = "- AI tools such as language models", "- AI agents without a person"
+        for allowed, forbidden in (("Allowed", "Forbidden"), ("Welcome", "Not here")):
+            before = self.ai(f"## {allowed}\n{tools}\n## {forbidden}\n{agents}",
+                             ("allowed", tools), ("banned", agents))
+            after = self.ai(f"## {allowed}\n## {forbidden}\n{agents}\n{tools}",
+                            ("banned", tools), ("banned", agents))
+            self.assertEqual((before["verdict"], before["approval_sha"]),
+                             (after["verdict"], after["approval_sha"]))
+            for what in ("claims", "bans"):
+                self.assertLess(set(before[what]), set(after[what]))
+            self.assertEqual(len(after["bans"]), 2)
+
+    def test_a_heading_that_forbids_is_a_claim_of_its_own(self):
+        """The reader calls it unclear under both, so only the heading tells."""
+        tools = "- AI tools such as language models"
+        before, after = (self.ai(f"## {heading}\n{tools}", ("unclear", tools))
+                         for heading in ("Ask us first", "Forbidden"))
+        self.assertEqual((before["verdict"], before["approval_sha"]),
+                         (after["verdict"], after["approval_sha"]))
+        self.assertLess(set(before["claims"]), set(after["claims"]))
+
+    def test_a_ban_under_another_heading_is_another_ban(self):
+        """What the user said yes to was about scanning. This is about giving data away."""
+        tools = "- AI tools such as language models"
+        scan, data, same = (
+            self.ai(f"## {heading}\n{tools}\n{more}", ("banned", tools)) for heading, more in (
+                ("Never scan our hosts with", ""), ("Never give our data to", ""),
+                ("Never give our data to", "Be kind.")))
+        self.assertNotEqual(scan["bans"], data["bans"])
+        self.assertEqual(data["bans"], same["bans"])
+        self.assertEqual([e["under"] for e in scan["evidence"] if e["by"] == "reader"],
+                         ["## Never scan our hosts with"])
+        self.assertEqual([e["ban"] for e in scan["evidence"] if e["by"] == "reader"], scan["bans"])
+        alone = self.ai("No AI tools.", ("banned", "No AI tools."))
+        self.assertNotIn("under", alone["evidence"][0])
+        self.assertEqual([alone["evidence"][0]["ban"]], alone["bans"])
+
+    def test_a_heading_counts_with_all_its_rows(self):
+        """Somebody wrapped it by hand, and what forbids something stands on the second row."""
+        start, tools = "While you test our systems, the following things are", "- AI tools"
+        ends = "not allowed in summer:", "not allowed, and none gets our data:"
+        for between in " ", "\n":
+            one, two = (self.ai(f"{start}{between}{end}\n{tools}", ("banned", tools))
+                        for end in ends)
+            self.assertNotEqual(one["bans"], two["bans"])
+            self.assertEqual(one["approval_sha"], two["approval_sha"])
+            self.assertFalse(set(two["claims"]) <= set(one["claims"]))
+            self.assertEqual({e["under"] for e in two["evidence"]}, {f"{start} {ends[1]}"})
+        shas = [[d["sha"] for d in build(snapshot(
+            f"{start}\n{end}\n- shop.acme.test", [scope("*.acme.test", 1, type="WILDCARD")]))[
+                "denied_hosts"]] for end in ("out of scope:", "out of scope, whoever asks:")]
+        self.assertTrue(shas[0])
+        self.assertNotEqual(*shas)
+
+    def test_a_ban_counts_with_all_its_rows(self):
+        """The second row had an exception, or gets worse. A yes to the reader was for the ban
+        as it stood, whichever rows the reader quotes."""
+        first = "- Give no text of this program to AI tools"
+        before, *after = (f"{first}{more}" for more in (
+            "\n  unless we said yes", "", "\n  and never ask us for an exception"))
+        for rows in 1, 2:
+            one, *others = (self.ai(text, *(("banned", x) for x in text.split("\n")[:rows]))
+                            for text in (before, *after))
+            self.assertEqual(len(one["bans"]), 1)
+            for other in others:
+                self.assertFalse(set(one["bans"]) & set(other["bans"]))
+            self.assertEqual({e["ban"] for e in one["evidence"] if "ban" in e}, set(one["bans"]))
+
+    def test_the_end_of_a_long_heading_is_kept(self):
+        """What it says about the lines below it stands there."""
+        start = "We like to work with you, so be patient when it takes a few days. " * 6
+        for between in " ", "\n":
+            found = self.ai(f"{start}The following is{between}not allowed:\n- AI tools",
+                            ("banned", "- AI tools"))
+            for e in found["evidence"]:
+                self.assertTrue(e["under"].endswith(" The following is not allowed:"))
+                self.assertEqual(len(e["under"]), text.LONGEST)
+                self.assertIn(f"  This heading starts earlier. Read all of it at {e['link']}",
+                              list(program.quoted([e])))
+        short = self.ai("Not allowed:\n- AI tools", ("banned", "- AI tools"))["evidence"]
+        self.assertNotIn("starts earlier", "\n".join(program.quoted(short)))
+
+    def test_a_line_carries_its_own_exception(self):
+        found = row(build(snapshot("XSS pays nothing.\nSelf-XSS pays nothing unless chained.\n"),
+                          bug_types=[says("xss", "not_rewarded", "XSS pays nothing."),
+                                     says("xss", "not_rewarded",
+                                          "Self-XSS pays nothing unless chained.")]), "type:xss")
+        self.assertIsNone(found["unless"])
+        self.assertEqual({e["quote"]: e.get("unless", False) for e in found["evidence"]
+                          if e["by"] == "reader"},
+                         {"XSS pays nothing.": False,
+                          "Self-XSS pays nothing unless chained.": True})
+
+    def test_what_gets_milder_claims_nothing_new(self):
+        line = "SSRF on our hosts."
+        shot = snapshot(line)
+        claims = {}
+        for verdict_, unless in (("banned", None), ("unclear", None), ("not_rewarded", None),
+                                 ("not_rewarded", line)):
+            built = build(shot, bug_types=[says("ssrf", verdict_, line, unless=unless)])
+            claims[verdict_, bool(unless)] = set(row(built, "type:ssrf")["claims"])
+        banned, unclear, unpaid, excused = claims.values()
+        self.assertLess(unclear, banned)
+        self.assertLess(excused, unpaid)
+        self.assertFalse(unpaid & banned)  # check-scope says no to it, and only ask to unclear
+
+    def test_an_exclusion_of_hackerone_claims_more_than_the_same_words(self):
+        read = {"bug_types": [says("ssrf", "unclear", "Ask us about SSRF."),
+                              says("ssrf", "not_rewarded", "- SSRF")]}
+        text = "Ask us about SSRF.\n- SSRF"
+        before, after = (row(build(snapshot(text, exclusions=found), **read), "type:ssrf")
+                         for found in ((), [exclusion("SSRF")]))
+        self.assertEqual(before["approval_sha"], after["approval_sha"])
+        self.assertLess(set(before["claims"]), set(after["claims"]))
+
+    def test_a_misquote_has_its_own_identity(self):
+        """The reader joined two lines, so nobody knows which it means. Its words tell."""
+        texts = ("Keep chatbots\naway from our systems.", "Show this page to no\nthinking machine.")
+        first, second = (self.ai(text, ("banned", text.replace("\n", " "))) for text in texts)
+        silent = self.ai(texts[0], ("banned", "Keep chatbots"))
+        for a in (first, second):
+            self.assertEqual((a["verdict"], a["misquoted"]), ("unclear", "banned"))
+            self.assertEqual(len(a["bans"]), 1)
+        self.assertNotEqual(first["approval_sha"], second["approval_sha"])
+        self.assertNotEqual(first["bans"], second["bans"])
+        self.assertEqual((silent["verdict"], silent["misquoted"]), ("banned", None))
+        again = self.ai(f"{texts[0]}\nBe kind.", ("banned", texts[0].replace("\n", " ")))
+        self.assertEqual((first["approval_sha"], first["claims"]),
+                         (again["approval_sha"], again["claims"]))
+
+    def test_an_answer_to_silence_lapses_when_a_misquote_appears(self):
+        text = "Keep your robots\naway from us."
+        for method in ("automated-scanning", "brute-force", "manual"):
+            silent, spoken = (row(build(snapshot(text), methods=said), f"method:{method}")
+                              for said in ([], [says(method, "banned", text.replace("\n", " "))]))
+            self.assertNotEqual(silent["approval_sha"], spoken["approval_sha"])
+            self.assertEqual(spoken["verdict"], "unclear")
 
     def test_an_answer_to_silence_lapses_when_a_line_appears(self):
         silent, spoken = (row(build(snapshot(policy)), "method:ai-tools")

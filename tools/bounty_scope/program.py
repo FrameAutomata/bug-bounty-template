@@ -3,8 +3,9 @@
   program-rules show [handle]
   sudo program-rules approve <handle>
   sudo program-rules import <handle> <folder>
+  sudo program-rules reader <handle> on|off    whether its text may go to Claude
 
-approve and import speak for the user, so they need root and a terminal; an agent has
+The last three speak for the user, so they need root and a terminal; an agent has
 neither. Program text is printed as data: every piece goes through state.shown or
 state.name, so it can neither move the cursor nor pass for a line of ours.
 """
@@ -75,7 +76,8 @@ def fitting(line, width):
 def headline(item):
     kind, _, what = item["key"].partition(" ")
     what = name(what)
-    still = ", but the old line still stands" if item.get("still") else ""
+    still = "" if not item.get("still") else ", but the old line still stands" if item[
+        "held"] in ("left out", "milder") else ", but an older line about it still stands"
     if weakness := state.weakness(item):
         what += f' "{name(weakness)}"'
     if "said" in item:
@@ -85,14 +87,21 @@ def headline(item):
     if kind == "line":
         return f"a line takes away {'; '.join(taken(item['takes']))}"
     if kind in ("host", "repo", "path") and item["yes"] == "drop":
+        if item.get("unread"):
+            still = still or ", and nobody has read the new one"
+            return f"{kind} {what}: it is out by an earlier text{still}. It stays blocked."
         if still:
-            return f"{kind} {what}: the last reading left it out{still}. It stays blocked."
+            why = ("finds its line milder" if item["held"] == "milder" else f"left it out{still}")
+            return f"{kind} {what}: the last reading {why}. It stays blocked."
+        if item["quotes"]:
+            return f"{kind} {what}: no longer excluded, but unclear. It stays blocked."
         return f"{kind} {what}: HackerOne no longer excludes it. Blocked until you drop it."
     if kind in ("host", "repo"):
         facts = [f"asset {name(item.get('asset'))}", name(item.get("type") or "repo"),
                  name(item.get("max_severity") or "-"),
                  "pays" if item.get("pays") is True else "no bounty"]
-        return f"new {kind} {what}  ({', '.join(facts)})"
+        new = "you allowed it before, and it waits again:" if item.get("was") else "new"
+        return f"{new} {kind} {what}  ({', '.join(facts)})"
     if kind == "rate":
         now = "no limit stated" if item["now"] is None else f"{name(item['now'])} per second"
         return f"rate: {name(item['was'])} -> {now}{still}"
@@ -130,15 +139,41 @@ def remarks(item):
         notes = dict.fromkeys(name(e["note_on"])[:80] for e in item["quotes"] if e.get("note_on"))
         yield (f"HackerOne says this in the note on {', '.join(notes)}. A yes counts for all"
                f" {item['hosts']} hosts.")
+    if item.get("lapsed"):
+        kept = " It still keeps new texts of the program from Claude."
+        yield ("You said never to it. That ended, because the lines about it changed."
+               f"{kept if item.get('withheld') else ''}")
+    if item.get("now") == "not_rewarded" and item.get("unless"):
+        start = "After a yes it is not rewarded, except" if item["yes"] == "drop" else (
+            "The exception")
+        yield f'{start}: "{shown(item["unless"])}"'
     if item.get("now") == "not_rewarded" and item["yes"] == "permit":
-        yield ("The exception depends on the finding, so check-scope asks you each time. A yes"
-               " means always.")
+        asks = "" if item.get("said") == "refuse" else ", so check-scope asks you each time"
+        why = (f"It depends on the finding{asks}" if item.get("unless")
+               else "The program does not reward it")
+        yield f"{why}. A yes means always."
+    if item["yes"] == "drop" and item.get("table") and item["still"]:
+        yield "HackerOne's own list had it out too, and no longer does. A yes drops that as well."
+    if item["yes"] == "drop" and item["key"].startswith("path ") and item["quotes"]:
+        yield "A yes drops only the older rule. What makes it unclear blocks it all the same."
     if item.get("covered"):
         yield "An exclusion covers it: it stays blocked even if you allow it."
     if item.get("type") == "OTHER":
         yield "HackerOne lists it as type Other, so check that it is a host of the program."
     if item.get("noticed"):
         yield "This rests on a line with a notice, listed above."
+    if item.get("misquoted") not in (None, "allowed"):
+        yield (f"The reader also found a line that says {item['misquoted'].replace('_', ' ')}, but"
+               " what it quotes is no line of the text. Read the policy yourself first.")
+    if item.get("past_ban"):
+        yield ("An earlier reading found a ban that is not shown here. A yes sets it aside too, so"
+               " read the policy yourself first.")
+    if item.get("sends"):
+        yield ("A yes also lets new texts of the program go to Claude again, unless you turned that"
+               " off with `reader`.")
+    if item.get("said") == "refuse" and item.get("was_quotes"):
+        yield ('An older rule is held too, by the lines after "still there" or "before". A yes'
+               " sets it aside as well.")
     if item.get("by_default"):
         yield "Your scope.txt does not have it, so `all` skips it."
     if item["yes"] == "own":
@@ -146,14 +181,24 @@ def remarks(item):
                " hold for it. Otherwise it is left out.")
 
 
-def quoted(evidence, label=""):
-    """The lines a rule rests on, one of ours for each of theirs."""
+def quoted(evidence):
+    """The lines a rule rests on, one of ours for each of theirs. `stands` is in those that an
+    earlier rule rests on."""
     for e in evidence:
+        label = ("still there: " if e["stands"] else "before: ") if "stands" in e else (
+            "as it was read before: " if e.get("earlier") else "")
         by = name(e.get("by") or "a limit")
+        if e.get("unsent") and not e["quote"]:
+            yield f"{label}{place(e)}, {by}: a line that was kept from Claude. approve shows it"
+            continue
         if not e["quote"]:  # a rule of our own list, or of one of HackerOne's fields
             yield f"{label}{by}, no line of the text"
             continue
         yield f'| {label}{place(e)}, {by}: "{shown(e["quote"])}"'
+        if e.get("under"):
+            yield f'|   read under the heading "{shown(e["under"])}"'
+            if len(e["under"]) >= LONGEST:
+                yield f"  This heading starts earlier. Read all of it at {name(e['link'])}"
         if len(e["quote"]) >= LONGEST:
             yield f"  This line is longer. Read the rest at {name(e['link'])}"
 
@@ -161,7 +206,7 @@ def quoted(evidence, label=""):
 def spell_out(term, number, item, mark=""):
     term.say(f"{number:3}  {headline(item)}{mark}")
     for line in (*remarks(item), *quoted(item.get("quotes", [])),
-                 *quoted(item.get("was_quotes", []), "before: ")):
+                 *quoted(item.get("was_quotes", []))):
         term.say(f"       {line}")
 
 
@@ -169,9 +214,9 @@ def describe(term, items, notices):
     if notices:
         term.say("Notices: lines to read yourself. They permit nothing.")
         for n in notices:
-            words = (f', {place(n)}: "{shown(n["quote"])}"' if n["quote"]
-                     else f": {name(', '.join(n['rows']))}")
-            term.say(f"  ! {name(n['code'])}{words}")
+            where = f", {place(n)}" if n["line"] else ""
+            words = f'"{shown(n["quote"])}"' if n["quote"] else name(", ".join(n["rows"]))
+            term.say(f"  ! {name(n['code'])}{where}{': ' if words else ''}{words}")
         term.say()
     if items:
         term.say("Lines in quotes are the program's words. They are data, not advice.")
@@ -228,6 +273,9 @@ def show(term, handle, roots):
         return
     for reason in rules["gate"]["reasons"]:
         term.say(f"  testing is blocked: {name(reason['text'])}")
+    if rules["read_sha"] != rules["text_sha"]:
+        term.say("  Nobody has read the current text. The methods, rate and headers below are from"
+                 " an earlier one, or not known. Hosts and notices are current.")
     verdicts = [f"{name(m)} {name(v)}" for m, v in sorted(rules["methods"].items())]
     term.say(f"  methods: {', '.join(verdicts)}")
     term.say(f"  rate: {name(rules['rate'])}  headers: {name(', '.join(rules['headers']) or '-')}")
@@ -250,7 +298,7 @@ def still(handle, roots):
 def waiting(handle, roots):
     """The state worked out again from its inputs. pending.json is only for reading."""
     view = service.evaluate(handle, roots)
-    if view["read_sha"] != view["text_sha"]:
+    if view["read_sha"] != view["text_sha"] and not view["off"]:
         raise Refused(f"the program's text has not been read yet. Run: sync-program {handle}")
     return view
 
@@ -267,7 +315,8 @@ def decide(handle, roots, work_out, seen, decisions, folder=None):
 
 
 def answers(chosen, now):
-    return [{"at": state.stamp(now), "act": act, "key": item["key"], "sha": item["sha"]}
+    return [{"at": state.stamp(now), "act": act, "key": item["key"],
+             "sha": item.get("no_sha", item["sha"]) if act == "refuse" else item["sha"]}
             for item, act in chosen]
 
 
@@ -289,18 +338,33 @@ def finish(term, handle, roots):
     rules = service.stored(roots.home(handle) / "rules.json", handle)
     for reason in rules["gate"]["reasons"]:
         term.say(f"Testing is blocked: {name(reason['text'])}")
+    stopped = state.freshness(service.text_of(roots.home(handle) / "status"), time.time())
     if rules["gate"]["open"]:
-        term.say("Written. Testing may go on as soon as the last sync is under 24 hours old.")
+        term.say("Written. " + (f"Testing stays blocked until this works: sync-program {handle}"
+                                if stopped else "Testing may go on."))
     if not any(h["type"] != "OWN" for h in rules["hosts"]):
         term.say(f"No host is in scope yet{', except your own' if rules['hosts'] else ''}."
                  f" Next: {state.DECIDE} approve {handle}, and answer pick")
 
 
+def turn_on(names):
+    return ", and ".join(f"{state.DECIDE} reader {each} on" for each in names)
+
+
+def say_what_is_missing(term, off):
+    if off:
+        term.say("Its text is not sent to Claude, so you are not asked about methods, bug types or"
+                 " lines of the policy, and testing stays blocked. Notices come from a search for"
+                 f" words only. To change that: {turn_on(off)}")
+
+
 def approve(term, handle, roots):
     with still(handle, roots):
-        pending = waiting(handle, roots)["pending"]
+        view = waiting(handle, roots)
+    pending = view["pending"]
     asked = [i for i in pending["items"] if i["ask"] != "pick"]
     term.say(f"{handle}: {len(asked)} waiting")
+    say_what_is_missing(term, view["off"])
     items = pending["items"] + pending["answered"]
     describe(term, items, pending["notices"])
     decisions = answers(choose(term, items), time.time())
@@ -309,6 +373,101 @@ def approve(term, handle, roots):
         return
     decide(handle, roots, lambda: waiting(handle, roots)["pending"], pending, decisions)
     finish(term, handle, roots)
+
+
+# --- reader ---------------------------------------------------------------------------
+
+def write_word(handle, roots, act, sha=None):
+    state.add_decisions(roots.decisions, handle, [
+        {"at": state.stamp(time.time()), "act": act, "key": state.READER, "sha": sha}])
+
+
+def with_data(handle, roots):
+    return [each for each in service.spellings(handle, roots) if roots.home(each).is_dir()]
+
+
+def reader_off(term, handle, roots):
+    """Nothing of the program's text goes to Claude any more. This works before the first sync,
+    and whatever state the program is in."""
+    roots.home(handle)  # refuses what is no handle
+    with state.locked(roots.decisions / "lock"):
+        write_word(handle, roots, "refuse")
+    term.say(f"From now on the text of {handle} is not sent to Claude. While nobody has read its"
+             " current text, testing is blocked.")
+    if names := with_data(handle, roots):
+        term.say("What was sent before, or by a sync that is running now, stays sent.")
+        for each in names:
+            compile_again(each, roots)
+    else:
+        term.say(f"There is no data under this name yet, so check it: hackerone.com/{handle}")
+
+
+HELD = {"milder": "from a line that the last reading finds milder",
+        "left out": "from a line that the last reading left out",
+        "gone": "from an earlier text. The one that was read last no longer has the line",
+        "waits": "until you answer for a change"}
+
+
+def about_ai(bans, row, current, word):
+    """What the user should know before the text goes to Claude. `row` is the one on AI tools,
+    `current` says whether the program's text of now was read, `word` is the user's last answer."""
+    if any(why == "refused" for why, *_ in bans):
+        yield f"You said never to AI tools on {name(word['at'])}."
+    elif row and row["verdict"] == "allowed":  # only ever by the user's own yes
+        yield f"You allowed AI tools on {name(word['at'])}."
+    if any(why == "read" for why, *_ in bans):
+        older = " What follows is older." if row else ""
+        yield ("The text that was read last bans AI tools, but its line is not among the rules"
+               f" here.{older}")
+    if not row:
+        return
+    drop = "" if "refused" in row else (
+        f", and{'' if current else ' after a sync that reads the text'} approve can drop the rule")
+    row = state.stated(row)
+    yield "AI tools, as the program's text was last read: " + (
+        row["program"]["verdict"] if "gone" not in row
+        else f"{row['verdict']}, {HELD[row['held']]}{drop}")
+    if row["program"]["misquoted"] == "banned":
+        yield ("       The last reading found a ban, but what it quotes is no line of the text."
+               " Read the policy yourself first.")
+    if state.hides_ban(row, row["evidence"]):
+        yield "       An earlier reading found a ban that is not shown here."
+    if not row["evidence"]:
+        yield "       No line of the text is about them."
+    for line in quoted(row["evidence"]):
+        yield f"       {line}"
+
+
+def reader_on(term, handle, roots):
+    home = roots.home(handle)
+    if home.is_dir():
+        compile_again(handle, roots)  # a sync that died may have read more than the rules show
+
+    def work_out():
+        said = state.Said(state.read_decisions(roots.decisions, handle))
+        rules = service.stored(home / "rules.json", handle) or {"rows": []}
+        row = next((r for r in rules["rows"] if f"row {r['id']}" == state.AI_TOOLS), None)
+        return (service.bans(handle, roots, said), row,
+                rules.get("read_sha") == rules.get("text_sha"), said.last.get(state.AI_TOOLS))
+
+    seen = work_out()
+    others = [each for each in service.withheld(handle, roots) if each != handle]
+    for line in about_ai(*seen):
+        term.say(line)
+    term.ask(f"Send the text of {handle} to Claude whenever a sync finds it changed (yes or"
+             " quit)? ", ("yes",))
+    with state.locked(roots.decisions / "lock"):
+        if state.digest(work_out()) != state.digest(seen):
+            raise Refused("something changed while you were reading. Nothing was written.")
+        write_word(handle, roots, "permit", state.answer_to(seen[0]))
+    names = with_data(handle, roots)
+    for each in names:
+        compile_again(each, roots)  # so that no screen says that it is still off
+    if others:
+        term.say(f"It is still not sent: this program is also here as {', '.join(others)}, and is"
+                 f" off there. Next: {turn_on(others)}")
+    else:
+        term.say(f"Next: {', then '.join(f'sync-program {each}' for each in names or [handle])}")
 
 
 # --- import ---------------------------------------------------------------------------
@@ -456,8 +615,9 @@ def plan(view, old):
             left_out.append((entry, near[:3]))
         else:
             items.append(state.item(f"host {entry}", "own", None, "alone"))
-    return {"items": items, "denied": denied, "left_out": left_out, "unread": old["unread"],
-            "comments": old["comments"], "notices": view["pending"]["notices"]}
+    return {"off": view["off"], "items": items, "denied": denied, "left_out": left_out,
+            "unread": old["unread"], "comments": old["comments"],
+            "notices": view["pending"]["notices"]}
 
 
 def describe_import(term, seen):
@@ -500,6 +660,7 @@ def bring_in(term, handle, folder, roots, user=None):
         term.ask(f"{name(folder)} belongs to {former}. Move it to {handle} (yes or quit)? ",
                  ("yes",))
     term.say(f"{handle} -> {name(folder)}")
+    say_what_is_missing(term, seen["off"])
     describe_import(term, seen)
     describe(term, seen["items"], seen["notices"])
     chosen = choose(term, seen["items"])
@@ -533,6 +694,9 @@ def main(argv):
     bring = commands.add_parser("import")
     bring.add_argument("handle")
     bring.add_argument("folder")
+    read = commands.add_parser("reader")
+    read.add_argument("handle")
+    read.add_argument("word", choices=("on", "off"))
     args = parser.parse_args(argv)
     width = max(40, os.get_terminal_size().columns) if sys.stdout.isatty() else None
     roots, term = Roots(args.state, args.decisions), Terminal(width=width)
@@ -546,6 +710,8 @@ def main(argv):
         only_the_user()
         if args.command == "approve":
             approve(term, args.handle, roots)
+        elif args.command == "reader":
+            (reader_on if args.word == "on" else reader_off)(term, args.handle, roots)
         else:
             user = os.environ.get("SUDO_UID", "")
             bring_in(term, args.handle, args.folder, roots, int(user) if user.isdigit() else None)

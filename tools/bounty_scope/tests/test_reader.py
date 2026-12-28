@@ -136,6 +136,15 @@ class Form(unittest.TestCase):
             self.refused(form(limits=[limit | {"value": value}]))
 
 
+    def test_a_ban_on_ai_counts_in_a_form_that_is_refused(self):
+        ban = says("ai-tools", "banned", "x")
+        for raw in (form(methods=[ban]), {"methods": [ban, "x", {}]}, {"methods": [ban], "a": 1}):
+            self.assertTrue(reader.against_ai(raw))
+        for raw in (None, [], "x", {}, {"methods": None}, {"methods": "x"}, {"methods": [None]},
+                    form(methods=[says("ai-tools", "unclear", "x"), says("dos", "banned", "x")])):
+            self.assertFalse(reader.against_ai(raw))
+
+
 class Quotes(unittest.TestCase):
     def lines(self, quote, source="policy"):
         got = reader.validate(form(methods=[says("dos", "banned", quote, source)]), TEXTS)

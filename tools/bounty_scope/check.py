@@ -155,14 +155,20 @@ def check_repo(text, active, handle, roots):
 
 # --- rows -----------------------------------------------------------------------------
 
+HELD = {  # what became of the lines of an earlier rule, as in state.stands
+    "milder": "the last reading finds the line milder, but nobody dropped the rule",
+    "left out": "the last reading left the line out, but nobody dropped the rule",
+    "gone": "the text that was read last no longer has the line, but nobody dropped the rule",
+    "waits": "a change waits for the user's answer"}
+
+
 def by_row(row, what):
     """A row's verdict as an answer. Only a bug type can be `no` because it is not paid."""
     if row is None:
         return reason("ask", what, "there is no rule about it.")
-    verdict, gone = row["verdict"], " (the line is gone, but nobody dropped the rule)"
-    if row.get("still"):
-        gone = " (the last reading left the line out, but it still stands)"
-    gone = gone if "gone" in row else ""
+    verdict = row["verdict"]
+    gone = (" (the user said never)" if "refused" in row
+            else f" ({HELD[row['held']]})" if "gone" in row else "")
     if verdict == "not_rewarded" and row["kind"] == "type":
         if row.get("unless"):
             return reason("ask", what, f'not rewarded, except: "{shown(row["unless"])}"{gone}',

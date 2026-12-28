@@ -177,12 +177,22 @@ KEEP = {"denied_hosts": denied_host, "denied_paths": denied_path, "limits": limi
         "headers": header, "links": lambda row, line: {"holds": row["holds"]}}
 
 
+def against_ai(raw):
+    """Whether the reader says that the text bans AI tools. It is one itself, so this counts even
+    when a quote or the rest of its form does not check out."""
+    rows = raw.get("methods") if isinstance(raw, dict) else None
+    return any(isinstance(row, dict) and (row.get("id"), row.get("verdict")) == (
+        "ai-tools", "banned") for row in (rows if isinstance(rows, list) else ()))
+
+
 def validate(raw, sources):
-    """The form with a line number for every quote, and in `dropped` what did not check out."""
+    """The form with a line number for every quote. What did not check out is in `dropped`, and
+    for each rule in `misquoted` with the words and the verdict that the reader gave."""
     check(raw, SCHEMA)
     texts = {s["id"]: s["lines"] for s in sources}
     compared = {id_: [normalise(line) for line in lines] for id_, lines in texts.items()}
-    form = {name: [] for name in SCHEMA["properties"]} | {"dropped": []}
+    form = {name: [] for name in SCHEMA["properties"]} | {
+        "dropped": [], "misquoted": {}, "against_ai": against_ai(raw)}
 
     def judged(row, _):
         at = matching(row["unless_quote"] or "", compared[row["source"]])
@@ -200,5 +210,7 @@ def validate(raw, sources):
                     if (item := KEEP.get(name, judged)(row, lines[n - 1]))]
             form[name] += kept
             if not kept:
-                form["dropped"].append(DROPPED[name].format(**row))
+                form["dropped"].append(what := DROPPED[name].format(**row))
+                form["misquoted"].setdefault(what, []).append(
+                    (normalise(row.get("quote", "")), row.get("verdict", "unclear")))
     return form

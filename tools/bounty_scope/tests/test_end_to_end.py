@@ -219,6 +219,19 @@ class Stages(Case):
         self.assertIn(f'"{AI}"', self.user.text)
         self.assert_open()
 
+    def test_a_text_that_may_not_go_to_claude_stops_testing_once_it_changes(self):
+        self.start()
+        program.reader_off(User().term, "acme", self.world.roots)
+        self.assertTrue(self.world.sync(["false"]))
+        self.assert_open()
+        self.world.attributes["policy"] += "One more line.\n"
+        self.assertFalse(self.world.sync(["false"]))
+        self.assert_stopped("Only the user can change that")
+        self.assertIn("The program's text is not sent to Claude", self.show())
+        program.reader_on(User("yes").term, "acme", self.world.roots)
+        self.assertTrue(self.world.sync())
+        self.assert_open()
+
     def test_a_new_host_waits_for_the_user(self):
         self.start()
         self.world.scopes += [asset(7, "*.shop.test", "WILDCARD"),

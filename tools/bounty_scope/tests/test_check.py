@@ -260,7 +260,7 @@ class Rows(Case):
         self.world.attributes["policy"] += "Thank you.\n"
         self.world.sync()
         self.assertEqual(self.check(self.URL, "xss"), "no")
-        self.assertIn("the last reading left the line out, but it still stands", self.why)
+        self.assertIn("(the last reading left the line out, but nobody dropped the rule)", self.why)
 
     def test_ai_tools_are_part_of_every_answer(self):
         self.world.decide(("refuse", "row method:ai-tools"))
@@ -290,7 +290,32 @@ class Rows(Case):
         self.world.form["bug_types"].pop(0)
         self.world.sync()
         self.assertEqual(self.check(self.URL, "csrf"), "no")
-        self.assertIn("nobody dropped the rule", self.why)
+        self.assertIn("(the text that was read last no longer has the line, but nobody dropped the"
+                      " rule)", self.why)
+
+    def test_a_rule_whose_line_is_only_read_milder(self):
+        line = "XSS earns nothing here."
+        for more, verdict in ((line, "not_rewarded"), ("Thank you.", "allowed")):
+            self.world.attributes["policy"] += f"{more}\n"
+            self.world.form["bug_types"][2:] = [bug("xss", verdict, line)]
+            self.world.sync()
+            self.assertEqual(self.check(self.URL, "xss"), "no")
+        self.assertIn("(the last reading finds the line milder, but nobody dropped the rule)",
+                      self.why)
+
+    def test_the_users_never_is_not_taken_for_a_question(self):
+        self.world.sync()
+        self.assertEqual(self.check(self.URL, "ssrf"), "ask")
+        view = program.waiting("acme", self.world.roots)
+        [asks] = [i for i in view["pending"]["items"] if i["key"] == "row type:ssrf"]
+        state.add_decisions(self.world.roots.decisions, "acme",
+                            program.answers([(asks, "refuse")], self.world.now))
+        self.world.lists["weaknesses"].append(
+            {"id": "68", "attributes": {"name": "SSRF", "external_id": "cwe-918"}})
+        self.world.sync()
+        self.assertEqual(self.check(self.URL, "ssrf"), "no")
+        self.assertIn("(the user said never)", self.why)
+        self.assertNotIn("waits for", self.why)
 
     def test_program_text_cannot_draw_on_the_terminal(self):
         trick = f"{CSRF}\x1b[2J\u202e\u200b\r  yes  target: fine"

@@ -19,6 +19,9 @@ from bounty_scope.text import (LONGEST, LONGEST_SENTENCE, bare, clean, governed,
                                normalise, plain, sentences, split, visible, warnings)
 
 STRICTEST = ("banned", "unclear", "not_rewarded", "allowed")
+# What a line with this verdict says against a row. More of it is stricter.
+SAYS = {"allowed": (), "not_rewarded": ("not rewarded",), "unclear": ("unclear",),
+        "banned": ("unclear", "banned")}
 # HackerOne's own words and what the program excludes. A permission does not come from there.
 NEVER_PERMITS = {"core", "standard", "exclusion"}
 MOST_DENIES = 5000  # hosts and paths that the text names, counted by line
@@ -183,7 +186,8 @@ def number(text):
 class Book:
     """The sources, and what was found on their lines. Lines count from 1; 0 is no line."""
 
-    def __init__(self, texts):
+    def __init__(self, texts, misquoted):
+        self.misquoted = misquoted  # as in reader.validate
         self.texts = {s["id"]: s for s in texts}
         self.warned = {s["id"]: warnings(s["lines"]) for s in texts if s["id"] != "core"}
         self.above = {s["id"]: governed(s["lines"], EXCLUDES.search, s["id"].startswith("update:"),
@@ -206,8 +210,8 @@ class Book:
     def sha(self, source, n):
         """Stands for a line with all that decides what it says: its source, the heading above
         it and the rows of its sentence. An answer to the line lapses when any of it changes."""
-        rows = (self.heading(source, n), *self.groups[source][n])
-        text = "\n".join([source, *(normalise(self.line(source, row)) for row in rows)])
+        rows = (normalise(self.line(source, row)) for row in self.groups[source][n])
+        text = "\n".join([source, normalise(self.under(source, n)), *rows])
         return hashlib.sha256(text.encode()).hexdigest()
 
     def heading(self, source, n):
@@ -230,14 +234,66 @@ class Book:
         counted = {v for _, _, v, by in found if by != "default" and (permits or v != "allowed")}
         verdict = min(counted, key=STRICTEST.index, default=None)
         excuses = [unless for key, unless in found.items() if key[2] == verdict]
-        lines = {normalise(self.line(source, n)) for source, n, _, _ in found}
+        misquoted = self.misquoted.get(id_, [])
+        lines = {*(normalise(self.line(source, n)) for source, n, _, _ in found),
+                 *(quote for quote, _ in misquoted)}
+        claims, bans = self.claims(id_)
         return {"id": id_, "kind": id_.split(":")[0], "verdict": verdict or default,
+                "claims": sorted({hashed(claim) for claim in claims}),
+                "bans": sorted({hashed(ban) for ban in bans}),
+                "misquoted": min((v for _, v in misquoted), key=STRICTEST.index, default=None),
                 # An exception counts only when everything that says no names one.
                 "unless": excuses[0] if excuses and all(excuses) else None,
-                "evidence": [{**self.quote(source, n), "verdict": v, "by": by}
-                             for source, n, v, by in found],
+                "evidence": [self.evidence(*key, unless) for key, unless in found.items()],
                 "basis": "line" if verdict else basis,
-                "approval_sha": hashlib.sha256("\n".join(sorted(lines)).encode()).hexdigest()}
+                "approval_sha": hashed(sorted(lines))}
+
+    def evidence(self, source, n, verdict, by, unless):
+        """What a line says about a row, with what an earlier reading of it is compared by."""
+        # The end of a long heading is what rules the lines below it.
+        about = {"unless": bool(unless), "under": visible(self.under(source, n)).strip()[-LONGEST:],
+                 "ban": verdict == "banned" and hashed(self.ban(source, n))}
+        return {**self.quote(source, n), "verdict": verdict, "by": by,
+                **{k: v for k, v in about.items() if v}}
+
+    def under(self, source, n):
+        """The words of the heading that rules the line out, or nothing. It can take some rows."""
+        above = self.heading(source, n) if n and source in self.above else 0
+        return " ".join(self.line(source, row).strip() for row in self.groups[source][above]
+                        ) if above else ""
+
+    def ban(self, source, n):
+        """What a ban is known by: all rows of its sentence, and the heading above it."""
+        rows = self.groups[source][n] if n else ()
+        return (" ".join(normalise(self.line(source, row)) for row in rows),
+                normalise(self.under(source, n)))
+
+    def claims(self, id_):
+        """What each line says against the row, as (line, what), and its bans, as `ban` has them.
+        An answer to the row lapses when a line says more than it did, and one to a ban when it
+        stands under another heading. A ban also says all that `unclear` does, so what gets milder
+        is nothing new. The words of a misquote stand for the line nobody knows."""
+        found, bans = set(), set()
+        for (source, n, verdict, by), unless in self.found.get(id_, {}).items():
+            line, above = normalise(self.line(source, n)), normalise(self.under(source, n))
+            found |= {(line, says) for says in SAYS[verdict]}
+            if verdict == "not_rewarded" and not unless:
+                found.add((line, "without an exception"))
+            if verdict != "allowed" and by == "api":
+                found.add((line, "a field of HackerOne"))
+            if above:
+                found.add((line, f"under {above}"))
+            if verdict == "banned":
+                bans.add(self.ban(source, n))
+        for quote, verdict in self.misquoted.get(id_, ()):
+            found |= {(quote, says) for says in SAYS[verdict] or SAYS["unclear"]}
+            if verdict == "banned":
+                bans.add((quote, "misquoted"))
+        return found, bans
+
+
+def hashed(words):
+    return hashlib.sha256("\n".join(words).encode()).hexdigest()
 
 
 class Denies:
@@ -318,10 +374,10 @@ class Denies:
 def build(snapshot, read, vocab):
     """The rows and restrictions in the program's text. `read` is what reader.validate gave,
     or None while nobody has read the text."""
-    program, words, book = fields(snapshot["program"]), Words(vocab), Book(sources(snapshot))
+    program, words, read = fields(snapshot["program"]), Words(vocab), read or {}
+    book = Book(sources(snapshot), read.get("misquoted", {}))
     table = assets.generate(snapshot["structured_scopes"])
     denies = Denies(book, table["hosts"])
-    read = read or {}
 
     quoted = from_reader(book, denies, read, vocab)
     from_program(book, snapshot, program, words)

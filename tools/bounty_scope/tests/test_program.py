@@ -149,7 +149,7 @@ class Picking(User):
         self.screen.append(question)
         if question.startswith("all, pick"):
             return "pick"
-        shown = self.text.rsplit("Enter = later", 2)[-2]
+        shown = self.text.rsplit("Enter = later", 2)[-2].split("all, pick or quit? ")[-1]
         return self.answer if self.headline in shown else ""
 
 
@@ -332,6 +332,53 @@ class Sync(unittest.TestCase):
         self.assertIn("!late.acme.test", world.lines("scope.txt"))
         self.assertEqual(world.rules()["synced_at"], world.now)
 
+    def test_a_method_that_only_waits_is_not_said_to_be_gone(self):
+        for _ in range(3):
+            self.world.sync()
+            text = self.world.read("rules.md")
+            self.assertIn(f'| method:ai-tools | unclear | "{AI_LINE}"', text)
+            self.assertNotIn("no longer in the text", text)
+        # Nothing went away either when a second line allows it, or the reader names one only.
+        second = "AI agents are welcome in our program."
+        lines, methods = self.world.attributes["policy"], self.world.form["methods"]
+        self.world.attributes["policy"] = f"{lines}{second}\n"
+        for quotes in ((AI_LINE, second), (second, AI_LINE), (second,), (AI_LINE,)):
+            self.world.form["methods"] = [*(method("ai-tools", q) for q in quotes), methods[1]]
+            self.world.attributes["policy"] += "One more line.\n"
+            self.world.sync()
+            text = self.world.read("rules.md")
+            self.assertIn(f'| method:ai-tools | unclear | "{quotes[0]}"', text)
+            self.assertNotIn("no longer in the text", text)
+            self.assertNotIn("the last reading left out", text)
+        self.world.attributes["policy"] = f"{SCAN_LINE}\n"
+        self.world.form["methods"] = methods[1:]
+        self.world.sync()
+        self.assertIn("| method:ai-tools | unclear | none |", self.world.read("rules.md"))
+
+    def test_a_type_that_waits_never_had_a_line(self):
+        self.world.sync()
+        self.world.lists["weaknesses"].append(
+            {"id": "68", "attributes": {"name": "SSRF", "external_id": "cwe-918"}})
+        for _ in range(2):
+            self.world.sync()
+            self.assertIn("| type:ssrf | unclear, waits for your answer | none |",
+                          self.world.read("rules.md"))
+
+    def test_a_header_that_is_gone_stays_marked_without_a_reading(self):
+        line = "Send the header X-Bug-Bounty with every request."
+        plain = self.world.attributes["policy"]
+        self.world.attributes["policy"] += f"{line}\n"
+        self.world.form["headers"] = [{"name": "X-Bug-Bounty", "source": "policy", "quote": line}]
+        self.world.sync()
+        self.world.attributes["policy"], self.world.form["headers"] = plain, []
+        self.world.sync()
+        for reader in (None, ["false"], ["false"]):
+            self.world.sync(reader)
+            self.assertIn("| header:X-Bug-Bounty | allowed, no longer in the text that was read"
+                          " last |",
+                          self.world.read("rules.md"))
+            self.world.attributes["policy"] += "One more line.\n"
+
     def test_rules_md_leads_to_each_line(self):
         world = self.world
         world.attributes["policy"] += "Automated scanning must not " + "really " * 60 + "hurt.\n"
@@ -504,7 +551,7 @@ class Approve(unittest.TestCase):
         self.assertIn("host status.acme.test: the last reading left it out, but the old line still"
                       " stands", self.approve("all", *[""] * 9))
         self.assertIn("!status.acme.test", self.world.lines("scope.txt"))
-        self.assertIn(f'| before: policy 3, reader: "{ban}"',
+        self.assertIn(f'| still there: policy 3, reader: "{ban}"',
                       self.pick("host status.acme.test:", ""))
         # And when the line is gone, the old one is shown.
         self.world.attributes["policy"] = f"{AI_LINE}\n{SCAN_LINE}\n"
@@ -612,6 +659,32 @@ class Approve(unittest.TestCase):
                 self.approve(*replies)
         self.assertEqual(self.world.decisions(), [])
 
+    def test_a_host_that_comes_back_waits_again(self):
+        self.approve("all", "y", "", "")
+        gone, back = self.world.scopes[1:], self.world.scopes
+        for scopes, there in ((gone, False), (back, False), (back, False)):
+            self.world.scopes = scopes
+            self.assertTrue(self.world.sync())
+            self.assertEqual("*.acme.test" in self.world.lines("scope.txt"), there)
+        self.assertIn("- host \\*.acme.test: lapsed -> allow", self.world.read("pending.md"))
+        self.assertIn("you allowed it before, and it waits again: host *.acme.test  (asset 1,",
+                      self.approve("all", "", ""))
+        self.assertIn("*.acme.test", self.world.lines("scope.txt"))
+        self.assertTrue(self.world.sync())
+        self.assertIn("*.acme.test", self.world.lines("scope.txt"))
+
+    def test_no_earlier_yes_counts_after_the_state_was_lost(self):
+        self.approve("all", "y", "", "")
+        self.assertIn("*.acme.test", self.world.lines("scope.txt"))
+        (self.world.home / "rules.json").unlink()
+        self.assertTrue(self.world.sync())
+        self.assertNotIn("*.acme.test", self.world.lines("scope.txt"))
+        self.assertFalse(self.world.rules()["gate"]["open"])
+        self.assertIn("you allowed it before, and it waits again: host *.acme.test",
+                      self.approve("all", "y", "", ""))
+        self.assertIn("*.acme.test", self.world.lines("scope.txt"))
+        self.assertTrue(self.world.rules()["gate"]["open"])
+
     def test_a_sync_while_the_user_reads(self):
         def widen():
             self.world.scopes.append(asset(7, "*.shop.test", "WILDCARD"))
@@ -647,6 +720,34 @@ class Approve(unittest.TestCase):
         self.world.sync(["false"])
         with self.assertRaisesRegex(state.Refused, "not been read"):
             self.approve("all")
+
+    def test_a_path_that_stays_blocked_is_not_said_to_be_free(self):
+        """The rule is only unclear now, by a line of its own."""
+        old, new = (f"{word} https://www.acme.test/admin{more}" for word, more in (
+            ("Do not test", " at all."), ("Please avoid", " during office hours.")))
+        policy = self.world.attributes["policy"]
+        self.world.attributes["policy"] = f"{policy}{old}\n"
+        self.world.form["denied_paths"] = [{"source": "policy", "quote": old,
+                                            "host": "www.acme.test", "path": "/admin"}]
+        self.world.sync()
+        self.assertIn("deny www.acme.test /admin", self.world.lines("paths.txt"))
+        self.world.attributes["policy"] = f"{policy}{new}\n"
+        self.world.form["denied_paths"] = []
+        self.world.sync()
+        text = self.approve("all", *[""] * 9)
+        self.assertIn("path www.acme.test /admin: no longer excluded, but unclear. It stays"
+                      " blocked.\n       A yes drops only the older rule. What makes it unclear"
+                      f' blocks it all the same.\n       | policy 3, tripwire: "{new}"', text)
+        self.assertIn(f'| before: policy 3, reader: "{old}"', text)
+        self.assertIn("unclear www.acme.test /admin", self.world.lines("paths.txt"))
+
+    def test_the_last_words_after_a_failed_fetch(self):
+        self.assertIn("Written. Testing may go on.", self.approve("all", "y", "", ""))
+        self.world.fail["structured_scopes"] = fetch.Refused("no")
+        self.assertFalse(self.world.sync())
+        text = self.pick("method:automated-scanning", "y")
+        self.assertIn("Written. Testing stays blocked until this works: sync-program acme", text)
+        self.assertNotIn("may go on", text)
 
     def test_approving_does_not_undo_a_failed_fetch(self):
         self.world.fail = {"updates": fetch.Refused("no")}
@@ -714,6 +815,878 @@ class Approve(unittest.TestCase):
         self.assertEqual((done.returncode, done.stderr), (0, ""))
         self.assertIn("new host *.acme.test", done.stdout)
         self.assertIn(state.DECIDE + " approve acme", done.stdout)
+
+
+class Reader(unittest.TestCase):
+    """Which texts go to Claude: none of a program that is off, or that is against AI tools."""
+    BAN = "Never use AI tools, and give none of our data to one."
+    GONE = "from an earlier text. The one that was read last no longer has the line"
+
+    def setUp(self):
+        self.world = World(self)
+        self.given = self.world.top / "given"
+        self.given.write_text("")
+        (self.world.top / "reader.py").write_text(
+            "import json, sys\n"
+            "with open(sys.argv[1], 'a') as log:\n"
+            "    log.write(json.dumps(json.load(sys.stdin)) + '\\n')\n"
+            "print(open(sys.argv[2]).read())\n")
+
+    def sync(self):
+        """What the sync says. The reader notes every text that it is given."""
+        top = self.world.top
+        self.good = self.world.sync([sys.executable, "-I", str(top / "reader.py"),
+                                     str(self.given), str(top / "form.json")])
+        return "\n".join(self.world.said)
+
+    def times(self):
+        return len(self.given.read_text().splitlines())
+
+    def change(self, line="One more line."):
+        self.world.attributes["policy"] += f"{line}\n"
+
+    def turn(self, word, *replies, handle="acme", then=lambda: None):
+        user = User(*replies, then=then)
+        {"on": program.reader_on, "off": program.reader_off}[word](
+            user.term, handle, self.world.roots)
+        return user.text
+
+    def status(self):
+        return self.world.read("status").split()[::2]
+
+    def test_off_before_the_first_sync(self):
+        said = self.turn("off")
+        self.assertIn("There is no data under this name yet, so check it: hackerone.com/acme", said)
+        self.world.attributes["policy"] += "Do not test shop.acme.test.\n"
+        for _ in range(2):
+            said = self.sync()
+            self.assertEqual((self.good, self.times()), (False, 0))
+            self.assertIn("reader-off: its text is not sent to Claude", said)
+            self.assertIn("acme: reader-off, data of", said)
+            self.assertEqual(self.status(), ["blocked", "reader-off"])
+            self.assertEqual([r["code"] for r in self.world.rules()["gate"]["reasons"]],
+                             ["reader-off", "ai-tools"])
+        # What needs no reading holds: the table, and what the words of a line exclude.
+        for entry in ("!no.acme.test", "!shop.acme.test"):
+            self.assertIn(entry, self.world.lines("scope.txt"))
+        self.assertEqual(self.world.lines("paths.txt"), ["deny www.acme.test /merchant"])
+
+    def test_the_import_goes_on_without_a_reading(self):
+        self.turn("off")
+        self.sync()
+        folder = self.world.folder
+        (folder / "scope.txt").write_text("*.acme.test\n!pay.acme.test\n*.lab.localhost\n")
+        user = User("all", "y")
+        program.bring_in(user.term, "acme", str(folder), self.world.roots)
+        self.assertEqual(self.world.decisions(), [
+            ("refuse", "reader"), ("deny", "host pay.acme.test"), ("allow", "host *.acme.test"),
+            ("own", "host *.lab.localhost")])
+        self.assertIn("Its text is not sent to Claude, so you are not asked about methods",
+                      user.text)
+        self.assertNotIn("method:", user.text)
+        self.assertIn("Testing is blocked: The program's text is not sent to Claude", user.text)
+        self.assertIn("*.acme.test", self.world.lines("scope.txt"))
+        self.assertEqual(self.status(), ["blocked", "reader-off"])
+        self.world.scopes.append(asset(7, "*.shop.test", "WILDCARD"))
+        self.sync()
+        user = User("all")
+        program.approve(user.term, "acme", self.world.roots)
+        self.assertIn("*.shop.test", self.world.lines("scope.txt"))
+        self.assertEqual(self.times(), 0)
+
+    def test_on_again(self):
+        self.turn("off")
+        self.sync()
+        for replies in ((), ("quit",), ("y", "no", "quit")):
+            with self.assertRaises(program.Quit):
+                self.turn("on", *replies)
+        self.sync()
+        self.assertEqual(self.times(), 0)
+        self.assertIn("Next: sync-program acme", self.turn("on", "yes"))
+        # No screen says any more that it is off.
+        self.assertEqual(self.status(), ["blocked", "unread-text"])
+        self.assertNotIn("not sent to Claude", self.world.read("rules.md"))
+        self.sync()
+        self.assertEqual((self.good, self.times(), self.status()), (True, 1, ["ok", "-"]))
+        # The questions about the text come now.
+        user = User("all", "y", "", "")
+        program.approve(user.term, "acme", self.world.roots)
+        self.assertTrue(self.world.rules()["gate"]["open"])
+
+    def test_off_later(self):
+        self.sync()
+        self.assertIn("What was sent before, or by a sync that is running now, stays sent.",
+                      self.turn("off"))
+        self.sync()  # nothing is new, and the text was read
+        self.assertEqual((self.good, self.times(), self.status()), (True, 1, ["ok", "-"]))
+        rows = self.world.rules()["rows"]
+        self.change()
+        self.sync()
+        self.assertEqual((self.good, self.times(), self.status()),
+                         (False, 1, ["blocked", "reader-off"]))
+        self.assertEqual(self.world.rules()["rows"], rows)
+
+    def test_off_works_whatever_state_the_program_is_in(self):
+        self.sync()
+        (self.world.home / "rules.json").write_text("{")
+        self.turn("off")
+        self.assertEqual(self.world.decisions(), [("refuse", "reader")])
+
+    def test_a_no_to_ai_tools_is_one_to_the_reader(self):
+        self.sync()
+        user = User("pick", "", "n", "rest")
+        program.approve(user.term, "acme", self.world.roots)
+        self.assertEqual(self.world.decisions(), [("refuse", "row method:ai-tools")])
+        for line in ("One more line.", "You may use any AI tool you like."):
+            self.change(line)
+            self.assertIn("reader-off", self.sync())
+            self.assertEqual((self.good, self.times()), (False, 1))
+        self.assertIn(f'"{AI_LINE}"', self.turn("on", "yes"))
+        self.assertEqual(self.sync().count("reader-off"), 0)
+        self.assertEqual(self.times(), 2)
+
+    def test_a_ban_in_the_policy_is_one_too(self):
+        self.world.attributes["policy"] = f"{self.BAN}\n"
+        self.world.form["methods"] = [method("ai-tools", self.BAN, "banned")]
+        self.sync()
+        self.assertEqual((self.times(), self.world.rules()["methods"]["ai-tools"]), (1, "banned"))
+        for _ in range(2):
+            self.change()
+            self.sync()
+            self.assertEqual((self.good, self.times()), (False, 1))
+        said = self.turn("on", "yes")
+        self.assertIn(f'"{self.BAN}"', said)
+        self.assertNotIn("did not finish", said)
+        self.sync()
+        self.assertEqual((self.good, self.times()), (True, 2))
+
+    def test_a_yes_to_ai_tools_in_spite_of_a_ban(self):
+        self.ban_ai()
+        self.sync()
+        program.approve(Picking("method:ai-tools: banned", "y").term, "acme", self.world.roots)
+        self.assertEqual(self.world.rules()["methods"]["ai-tools"], "allowed")
+        self.change()
+        self.sync()
+        self.assertEqual((self.good, self.times()), (True, 2))
+
+    def ban_ai(self):
+        self.world.attributes["policy"] = f"{self.BAN}\n"
+        self.world.form["methods"] = [method("ai-tools", self.BAN, "banned")]
+
+    def test_a_ban_that_comes_after_a_yes_to_the_users_own_no(self):
+        self.sync()
+        self.world.decide(("refuse", "row method:ai-tools"))
+        self.assertIn("You said never to AI tools on x.", self.turn("on", "yes"))
+        self.ban_ai()
+        self.sync()
+        self.assertEqual((self.good, self.times()), (True, 2))
+        self.change()
+        self.sync()
+        self.assertEqual((self.good, self.times()), (False, 2))
+
+    def test_a_ban_that_a_dead_sync_read(self):
+        for rules_json in (None, "an older one"):
+            with self.subTest(rules_json):
+                self.setUp()
+                if rules_json:
+                    self.sync()
+                before = self.times()
+                self.ban_ai()
+                with mock.patch.object(service, "compile_stage", side_effect=KeyboardInterrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.sync()
+                self.assertEqual(self.times(), before + 1)
+                self.change()
+                for _ in range(2):
+                    self.sync()
+                    self.assertEqual((self.good, self.times()), (False, before + 1))
+                self.assertIn("The text that was read last bans AI tools", self.turn("on", "yes"))
+                self.sync()
+                self.assertEqual((self.good, self.times()), (True, before + 2))
+                self.change()  # now it is in rules.json, which the user has not answered for
+                self.sync()
+                self.assertEqual((self.good, self.times()), (False, before + 2))
+
+    def test_a_ban_that_another_sync_has_just_read(self):
+        """Its text is newer, and it comes in between the reading and the rules of the first."""
+        self.ban_ai()
+        compile_stage, late = service.compile_stage, []
+
+        def overtaken(*args):
+            if not late:
+                late.append(1)
+                self.change()
+                self.world.now += 1
+                service.fetch_stage("acme", self.world.roots, None, get=self.world.get)
+                with self.assertRaisesRegex(state.Refused, "reader-off"):
+                    service.read_stage("acme", self.world.roots, ["false"])
+            return compile_stage(*args)
+
+        with mock.patch.object(service, "compile_stage", overtaken):
+            self.sync()
+        self.assertEqual((self.good, self.times(), self.status()),
+                         (False, 1, ["blocked", "reader-off"]))
+
+    def test_a_ban_outlives_the_loss_of_the_rules(self):
+        self.ban_ai()
+        self.sync()
+        (self.world.home / "rules.json").unlink()
+        self.change()
+        self.sync()
+        self.assertEqual((self.good, self.times()), (False, 1))
+
+    def test_a_ban_that_the_user_dropped_does_not_come_back(self):
+        """Also when the text goes back to one that was read before."""
+        plain, form = self.world.attributes["policy"], self.world.form["methods"]
+        self.sync()
+        self.ban_ai()
+        self.sync()
+        self.world.attributes["policy"], self.world.form["methods"] = plain, form
+        self.sync()
+        self.assertEqual((self.good, self.times()), (True, 2))
+        self.assertIn(f"banned, {self.GONE}", self.turn("on", "yes"))
+        user = User("all", "y", "", "")
+        program.approve(user.term, "acme", self.world.roots)
+        self.assertEqual(self.world.rules()["methods"]["ai-tools"], "allowed")
+        self.change()
+        self.sync()
+        self.assertEqual((self.good, self.times()), (True, 3))
+
+    def test_the_screen_tells_whose_no_it_is(self):
+        self.sync()
+        self.world.decide(("refuse", "row method:ai-tools"))
+        self.sync()
+        self.assertEqual(self.world.rules()["methods"]["ai-tools"], "banned")
+        said = self.turn("on", "yes")
+        self.assertIn("You said never to AI tools on x.", said)
+        self.assertIn("AI tools, as the program's text was last read: allowed\n", said)
+
+    def test_the_screen_does_not_take_the_users_yes_for_the_programs(self):
+        self.ban_ai()
+        self.sync()
+        user = Picking("method:ai-tools: banned", "y")
+        program.approve(user.term, "acme", self.world.roots)
+        self.assertIn("A yes also lets new texts of the program go to Claude again", user.text)
+        said = self.turn("on", "yes")
+        self.assertIn("You allowed AI tools on ", said)
+        self.assertIn("AI tools, as the program's text was last read: banned\n", said)
+
+    def test_a_program_that_says_nothing_about_ai(self):
+        self.world.attributes["policy"], self.world.form["methods"] = "Be kind.\n", []
+        self.sync()
+        said = self.turn("on", "yes")
+        self.assertIn("last read: unclear\n       No line of the text is about them.", said)
+
+    LIST = "- AI tools such as language models"
+
+    def heading(self, words, verdict):
+        """The same item under another heading."""
+        self.world.attributes["policy"] = f"## {words}\n{self.LIST}\n"
+        self.world.form["methods"] = [method("ai-tools", self.LIST, verdict)]
+        self.sync()
+
+    def test_a_new_heading_turns_a_permission_into_a_ban(self):
+        self.heading("Allowed", "allowed")
+        program.approve(User("all", "y", "rest").term, "acme", self.world.roots)
+        self.assertTrue(self.world.rules()["gate"]["open"])
+        self.heading("Forbidden", "banned")
+        self.assertEqual((self.world.rules()["methods"]["ai-tools"], self.times()), ("banned", 2))
+        self.assertFalse(self.world.rules()["gate"]["open"])
+        self.change()
+        self.sync()
+        self.assertEqual((self.good, self.times()), (False, 2))
+        # And back: that is a new permission, which waits.
+        self.turn("on", "yes")
+        self.heading("Allowed", "allowed")
+        self.assertFalse(self.world.rules()["gate"]["open"])
+
+    def test_a_ban_that_comes_back_in_the_same_words(self):
+        self.heading("Forbidden", "banned")
+        self.turn("on", "yes")
+        self.heading("Allowed", "allowed")
+        self.world.attributes["policy"] += "One more line.\n"
+        self.sync()  # the yes still holds
+        self.assertEqual((self.good, self.times()), (True, 3))
+        self.world.attributes["policy"] = f"## Forbidden\n{self.LIST}\nOne more line.\n"
+        self.world.form["methods"] = [method("ai-tools", self.LIST, "banned")]
+        self.sync()
+        self.assertEqual((self.good, self.times()), (True, 4))
+        self.change()
+        self.sync()
+        self.assertEqual((self.good, self.times()), (False, 4))
+
+    def test_dropping_the_programs_ban_leaves_the_users_no(self):
+        silent = self.world.attributes["policy"] = "Be kind.\n"
+        self.world.form["methods"] = []
+        self.sync()
+        self.ban_ai()
+        self.sync()
+        program.approve(Picking("method:ai-tools: banned", "n").term, "acme", self.world.roots)
+        self.world.attributes["policy"], self.world.form["methods"] = silent, []
+        self.sync()
+        program.approve(Picking("method:ai-tools: banned -> unclear", "y").term, "acme",
+                        self.world.roots)
+        self.assertEqual(self.world.decisions(), [("refuse", "row method:ai-tools"),
+                                                  ("drop", "row method:ai-tools")])
+        self.change()
+        self.sync()
+        self.assertEqual((self.good, self.times()), (False, 2))
+
+    def test_a_ban_of_a_dead_sync_outlives_a_return_to_an_older_text(self):
+        self.sync()
+        plain, form = self.world.attributes["policy"], self.world.form["methods"]
+        self.ban_ai()
+        with mock.patch.object(service, "compile_stage", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.sync()
+        self.world.attributes["policy"], self.world.form["methods"] = plain, form
+        for _ in range(2):
+            self.sync()
+            self.assertEqual((self.good, self.times()), (True, 2))
+        self.change()
+        self.sync()
+        self.assertEqual((self.good, self.times()), (False, 2))
+        self.turn("on", "yes")
+        for times in (3, 4):
+            self.sync()
+            self.assertEqual((self.good, self.times()), (True, times))
+            self.change()
+
+    def test_a_return_to_a_text_with_a_ban_when_the_sync_dies(self):
+        """That text was read before, so nobody reads it again. Its ban counts all the same."""
+        self.ban_ai()
+        self.sync()
+        with_ban = self.world.attributes["policy"]
+        self.turn("on", "yes")
+        self.world.attributes["policy"], self.world.form["methods"] = "Be kind.\n", []
+        self.sync()
+        self.turn("on", "yes")
+        self.world.attributes["policy"] = with_ban
+        with mock.patch.object(service, "compile_stage", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.sync()
+        self.world.attributes["policy"] = "Be nice.\n"
+        self.sync()
+        self.assertEqual((self.good, self.times()), (False, 2))
+
+    def test_a_ban_comes_back_when_its_last_reading_is_answered(self):
+        """The same, with a yes to a ban that stands in the last reading and in no rule. It is
+        the ban of another text that the reader's form was no good for, or of the same text."""
+        for other in True, False:
+            with self.subTest(other=other):
+                self.setUp()
+                self.world.attributes["policy"] = "Be kind.\n"
+                self.sync()
+                self.ban_ai()
+                with_ban, methods = self.world.attributes["policy"], self.world.form["methods"]
+                if other:
+                    self.sync()
+                    self.turn("on", "yes")
+                    self.world.attributes["policy"] = "Something else.\n"
+                    self.world.form["methods"] = [{**methods[0], "verdict": "banned", "more": 1}]
+                    self.sync()
+                else:
+                    self.dead_sync()
+                # In the first case that text was read before, so its reading notes nothing.
+                self.world.attributes["policy"] = "Be kind.\n" if other else "Be nice.\n"
+                self.world.form["methods"] = []
+                self.sync()
+                self.turn("on", "yes")
+                self.sync()
+                self.assertTrue(self.good)
+                self.world.attributes["policy"] = with_ban
+                self.world.form["methods"] = methods
+                self.dead_sync()
+                before = self.times()
+                self.world.attributes["policy"] = with_ban + "One more line.\n"
+                self.sync()
+                self.assertEqual((self.good, self.times()), (False, before))
+
+    def test_a_yes_to_the_ban_of_a_reading_that_fails_again(self):
+        """It is the same text and the same ban, so the next sync may try once more."""
+        self.ban_ai()
+        self.world.form["methods"][0]["more"] = 1
+        self.sync()
+        self.turn("on", "yes")
+        for times in 2, 3, 4:
+            self.assertIn("reader-failed", self.sync())
+            self.assertEqual(self.times(), times)
+
+    def dead_sync(self):
+        with mock.patch.object(service, "compile_stage", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.sync()
+
+    def test_a_yes_to_the_ban_that_a_dead_sync_read(self):
+        """It is the same ban when it becomes a rule a moment later."""
+        self.ban_ai()
+        with mock.patch.object(service, "compile_stage", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.sync()
+        said = self.turn("on", "yes")
+        self.assertIn(f'"{self.BAN}"', said)
+        for times in (1, 2):
+            self.sync()
+            self.assertEqual((self.good, self.times()), (True, times))
+            self.change()
+
+    def test_a_ban_with_a_quote_that_is_not_in_the_text(self):
+        """The reader joined two lines, so nobody knows the line. But it saw a ban."""
+        self.world.attributes["policy"] = "Never use AI\ntools on our program, please.\n"
+        self.world.form["methods"] = [
+            method("ai-tools", "Never use AI tools on our program, please.", "banned")]
+        self.sync()
+        self.assertEqual(self.world.rules()["methods"]["ai-tools"], "unclear")
+        self.change()
+        self.sync()
+        self.assertEqual((self.good, self.times()), (False, 1))
+        self.assertIn("last read: banned\n       The last reading found a ban, but what it quotes"
+                      " is no line of the text.", self.turn("on", "yes"))
+        self.sync()
+        self.assertEqual((self.good, self.times()), (True, 2))
+
+    def test_a_yes_holds_when_a_reading_fails(self):
+        self.ban_ai()
+        self.sync()
+        self.turn("on", "yes")
+        self.change()
+        self.assertFalse(self.world.sync(["false"]))
+        for times in (2, 3):
+            self.sync()
+            self.assertEqual((self.good, self.times()), (True, times))
+            self.change()
+
+    def test_a_misquoted_ban_of_a_dead_sync(self):
+        self.sync()
+        self.world.attributes["policy"] = "Never use AI\ntools on our program, please.\n"
+        self.world.form["methods"] = [
+            method("ai-tools", "Never use AI tools on our program, please.", "banned")]
+        with mock.patch.object(service, "compile_stage", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.sync()
+        self.assertEqual(self.times(), 2)
+        self.world.attributes["policy"] = "Be kind.\n"
+        self.sync()
+        self.assertEqual((self.good, self.times()), (False, 2))
+
+    def test_approve_drops_a_ban_only_once_the_text_was_read(self):
+        self.ban_ai()
+        self.sync()
+        self.turn("on", "yes")
+        self.world.attributes["policy"] = f"{AI_LINE}\n"
+        self.world.form["methods"] = [method("ai-tools", AI_LINE)]
+        self.sync()
+        self.assertIn(f"{self.GONE}, and approve can drop the rule", self.turn("on", "yes"))
+        self.turn("off")
+        self.change()
+        self.sync()
+        self.assertIn("after a sync that reads the text approve can drop", self.turn("on", "yes"))
+
+    def test_before_the_service_ever_ran(self):
+        self.world.roots.state.rmdir()
+        self.turn("off")
+        self.assertIn("Next: sync-program acme", self.turn("on", "yes"))
+        self.assertEqual(self.world.decisions(), [("refuse", "reader"), ("permit", "reader")])
+
+    def test_what_an_agent_reads_has_no_line_that_was_not_read(self):
+        """The files and `show` are for everybody, approve is for the user."""
+        line = "Never test /staff, it holds data of customers."
+        self.sync()
+        self.turn("off")
+        self.change(line)
+        self.sync()
+        user = User()
+        program.show(user.term, "acme", self.world.roots)
+        for text in (user.text, *map(self.world.read, (
+                "rules.md", "pending.md", "pending.json", "other-assets.md", "scope.txt",
+                "paths.txt", "repos.txt", "status")), *self.world.said):
+            self.assertNotIn("customers", text)
+        self.assertIn("  ! path-named, policy 3", user.text)
+        self.assertIn("- Notice, path-named: (policy 3)", self.world.read("pending.md"))
+        user = User()
+        with contextlib.suppress(program.Quit):
+            program.approve(user.term, "acme", self.world.roots)
+        self.assertIn(f'! path-named, policy 3: "{line}"', user.text)
+
+    def test_what_was_kept_from_claude_stays_so_when_the_text_goes_back(self):
+        line = "Do not test shop.acme.test, it holds data of customers."
+        self.sync()
+        self.turn("off")
+        before = self.world.attributes["policy"]
+        self.change(line)
+        self.sync()
+        self.assertIn("!shop.acme.test", self.world.lines("scope.txt"))
+        self.world.attributes["policy"] = before
+        self.sync()
+        self.assertEqual((self.good, self.times()), (True, 1))
+        self.assertIn("!shop.acme.test", self.world.lines("scope.txt"))
+        user = User()
+        program.show(user.term, "acme", self.world.roots)
+        self.assertIn("policy 3, tripwire: a line that was kept from Claude", user.text)
+        for text in (user.text, *map(self.world.read, ("pending.md", "pending.json", "rules.md"))):
+            self.assertNotIn("customers", text)
+        user = User()
+        with contextlib.suppress(program.Quit):
+            program.approve(user.term, "acme", self.world.roots)
+        self.assertIn(f'before: policy 3, tripwire: "{line}"', user.text)
+
+    def test_a_ban_in_a_form_that_is_refused(self):
+        long = "Do not test these: " + ", ".join(f"h{n}.acme.test" for n in range(400))
+        self.ban_ai()
+        self.world.attributes["policy"] += f"{long}\n"
+        self.world.form["methods"].append(method("manual", long, "unclear"))
+        self.sync()
+        self.assertEqual((self.good, self.times()), (False, 1))
+        self.assertEqual(self.status(), ["blocked", "reader-off"])
+        for _ in range(2):
+            self.sync()
+            self.change()
+        self.assertEqual(self.times(), 1)
+        self.assertIn("The text that was read last bans AI tools", self.turn("on", "yes"))
+        self.sync()
+        self.assertEqual(self.times(), 2)
+
+    def test_another_line_about_ai_is_no_new_ban(self):
+        self.ban_ai()
+        self.sync()
+        self.turn("on", "yes")
+        for line in ("Bugs in our AI agents are not eligible.", "Be kind.",
+                     "Please keep your report confidential until we have fixed the bug."):
+            self.change(line)
+            self.sync()
+            self.assertTrue(self.good, line)
+        self.assertEqual(self.times(), 4)
+
+    def test_a_ban_in_a_form_that_is_refused_for_a_text_that_was_read(self):
+        """The first reading missed it, and its file was lost, so the same text goes out again."""
+        self.world.attributes["policy"] = f"{self.BAN}\n"
+        self.world.form["methods"] = []
+        self.sync()
+        for file in (self.world.home / "read").glob("*.json"):
+            if file.name != "last.json":
+                file.unlink()
+        long = "x" * 6000
+        self.world.form["methods"] = [method("ai-tools", self.BAN, "banned"),
+                                      method("manual", long, "unclear")]
+        for _ in range(2):
+            self.sync()
+            self.assertEqual((self.good, self.times()), (False, 2))
+        self.change()
+        self.sync()
+        self.assertEqual(self.times(), 2)
+
+    def test_a_yes_to_the_reader_ends_under_another_heading(self):
+        item = "- AI tools such as language models"
+        for times, heading in ((1, "Never scan our hosts with"), (2, "Never give our data to")):
+            self.world.attributes["policy"] = f"## {heading}\n{item}\n"
+            self.world.form["methods"] = [method("ai-tools", item, "banned")]
+            self.sync()
+            self.assertEqual(self.times(), times)
+            if times == 1:
+                self.assertIn(f'read under the heading "## {heading}"', self.turn("on", "yes"))
+        self.change()
+        self.sync()
+        self.assertEqual((self.good, self.times()), (False, 2))
+
+    def test_no_promise_that_a_yes_does_not_keep(self):
+        """Another spelling is off too, or a sync that died has read a ban."""
+        promise = "A yes also lets new texts of the program go to Claude again"
+        self.sync()
+        program.approve(Picking("method:ai-tools: ", "n").term, "acme", self.world.roots)
+        user = Picking("you said never to method:ai-tools", "")
+        program.approve(user.term, "acme", self.world.roots)
+        self.assertIn(promise, user.text)
+        self.turn("off", handle="ACME")
+        user = Picking("you said never to method:ai-tools", "")
+        program.approve(user.term, "acme", self.world.roots)
+        self.assertNotIn(promise, user.text)
+        self.setUp()
+        self.sync()
+        read, form = self.world.attributes["policy"], dict(self.world.form)
+        self.ban_ai()
+        with mock.patch.object(service, "compile_stage", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.sync()
+        self.world.attributes["policy"], self.world.form = read, form
+        self.sync()
+        program.approve(Picking("method:ai-tools: ", "n").term, "acme", self.world.roots)
+        user = Picking("you said never to method:ai-tools", "y")
+        program.approve(user.term, "acme", self.world.roots)
+        self.assertNotIn(promise, user.text)
+        self.change()
+        self.sync()
+        self.assertFalse(self.good)
+
+    def test_the_screens_tell_a_milder_line_from_one_left_out(self):
+        item = "- AI tools such as language models"
+        self.world.attributes["policy"] = f"## Forbidden\n{item}\n"
+        self.world.form["methods"] = [method("ai-tools", item, "banned")]
+        self.sync()
+        self.turn("on", "yes")
+        self.world.attributes["policy"] = f"## Allowed\n{item}\n"
+        self.world.form["methods"] = [method("ai-tools", item)]
+        self.sync()
+        self.assertIn("| method:ai-tools | banned, which the last reading finds milder |",
+                      self.world.read("rules.md"))
+        self.assertIn("last read: banned, from a line that the last reading finds milder, and"
+                      " approve can drop the rule", self.turn("on", "yes"))
+
+    def test_a_host_of_an_earlier_text_while_nobody_has_read_this_one(self):
+        line = "The shop at shop.acme.test belongs to a partner."
+        self.world.attributes["policy"] = f"{line}\n"
+        self.world.form = {**EMPTY, "denied_hosts": [
+            {"source": "policy", "quote": line, "host": "shop.acme.test"}]}
+        self.sync()
+        self.change()
+        self.assertFalse(self.world.sync(["false"]))
+        user = User()
+        program.show(user.term, "acme", self.world.roots)
+        self.assertIn("host shop.acme.test: it is out by an earlier text, but the old line still"
+                      " stands. It stays blocked.", user.text)
+
+    def test_a_path_of_an_earlier_text_while_nobody_has_read_this_one(self):
+        """The search for words finds the path unclear. That is no reading."""
+        line, other = "Never touch /admin on www.acme.test please.", "Keep off /admin, all of you."
+        for now, says in ((line, "but the old line still stands"),
+                          (other, "and nobody has read the new one")):
+            self.setUp()
+            self.world.attributes["policy"] = f"{line}\n"
+            self.world.form = {**EMPTY, "denied_paths": [
+                {"source": "policy", "quote": line, "host": "www.acme.test", "path": "/admin"}]}
+            self.sync()
+            self.world.attributes["policy"] = f"{now}\nThank you.\n"
+            self.assertFalse(self.world.sync(["false"]))
+            user = User()
+            program.show(user.term, "acme", self.world.roots)
+            self.assertIn(f"path www.acme.test /admin: it is out by an earlier text, {says}. It"
+                          " stays blocked.", user.text)
+
+    def test_the_screens_say_when_the_line_that_bans_is_gone(self):
+        """Another line about AI stands, and is only read milder."""
+        ask = "Tell us when you use AI tools."
+        self.world.attributes["policy"] = f"{ask}\n{self.BAN}\n"
+        self.world.form["methods"] = [method("ai-tools", ask, "unclear"),
+                                      method("ai-tools", self.BAN, "banned")]
+        self.sync()
+        self.turn("on", "yes")
+        self.world.attributes["policy"] = f"{ask}\n"
+        self.world.form["methods"] = [method("ai-tools", ask)]
+        self.sync()
+        self.assertIn("| method:ai-tools | banned, no longer in the text that was read last |",
+                      self.world.read("rules.md"))
+        self.assertIn(f"banned, {self.GONE}", self.turn("on", "yes"))
+        user = Picking("nothing", "")
+        program.approve(user.term, "acme", self.world.roots)
+        self.assertIn("method:ai-tools: banned -> allowed, but an older line about it still stands",
+                      user.text)
+        self.assertIn(f'| before: policy 2, reader: "{self.BAN}"', user.text)
+        self.assertIn(f'| still there: policy 1, reader: "{ask}"', user.text)
+
+    def test_a_never_that_ended_can_still_keep_the_texts_from_claude(self):
+        """The program goes back to a text that was read before."""
+        kept = "changed. It still keeps new texts of the program from Claude."
+        self.sync()
+        first = self.world.attributes["policy"], self.world.form
+        self.ban_ai()
+        self.sync()
+        program.approve(Picking("method:ai-tools", "n").term, "acme", self.world.roots)
+        self.world.attributes["policy"], self.world.form = first
+        self.sync()
+        user = Picking("nothing", "")
+        program.approve(user.term, "acme", self.world.roots)
+        self.assertIn(kept, user.text)
+        self.change()
+        self.sync()
+        self.assertFalse(self.good)
+        self.turn("on", "yes")
+        self.sync()
+        user = Picking("nothing", "")
+        program.approve(user.term, "acme", self.world.roots)
+        self.assertIn("You said never to it. That ended", user.text)
+        self.assertNotIn(kept, user.text)
+
+    def test_an_earlier_misquoted_ban_beside_one_with_its_line(self):
+        """Both go when the program returns to a text that was read before. A yes ends both."""
+        hidden = "An earlier reading found a ban that is not shown here."
+        self.sync()
+        first = self.world.attributes["policy"], self.world.form
+        self.world.attributes["policy"] = f"{self.BAN}\nShow this page to no\nmachine.\n"
+        self.world.form = {**EMPTY, "methods": [
+            method("ai-tools", self.BAN, "banned"),
+            method("ai-tools", "Show this page to no machine.", "banned")]}
+        self.sync()
+        self.world.attributes["policy"], self.world.form = first
+        self.sync()
+        user = Picking("nothing", "")
+        program.approve(user.term, "acme", self.world.roots)
+        self.assertIn(hidden, user.text)
+        self.assertIn(hidden, self.turn("on", "yes"))
+
+    def test_a_second_ban_with_a_wrong_quote(self):
+        texts = ("Keep chatbots\naway from our systems.\n", "Show this page to no\nmachine.\n")
+        for answer in ("approve", "on"):
+            self.setUp()
+            for text in texts:
+                self.world.attributes["policy"] = text
+                self.world.form["methods"] = [
+                    method("ai-tools", " ".join(text.split("\n")).strip(), "banned")]
+                self.sync()
+                self.assertFalse(self.world.rules()["gate"]["open"])
+                if text == texts[0]:
+                    self.turn("on", "yes") if answer == "on" else program.approve(
+                        Picking("method:ai-tools: unclear", "y").term, "acme", self.world.roots)
+            self.assertEqual(self.times(), 2)
+            self.change()
+            self.sync()
+            self.assertEqual((self.good, self.times()), (False, 2), answer)
+
+    def test_the_question_warns_of_a_ban_without_its_line(self):
+        self.world.attributes["policy"] = f"{AI_LINE}\nBut do not give any data of ours\nto one.\n"
+        self.world.form["methods"] = [
+            method("ai-tools", AI_LINE),
+            method("ai-tools", "But do not give any data of ours to one.", "banned")]
+        self.sync()
+        user = Picking("method:ai-tools: unclear", "y")
+        program.approve(user.term, "acme", self.world.roots)
+        self.assertIn("The reader also found a line that says banned, but what it quotes is no line"
+                      " of the text.", user.text)
+        self.assertIn("A yes also lets new texts of the program go to Claude again", user.text)
+
+    def test_reader_on_warns_of_a_ban_that_the_older_rule_covers(self):
+        self.ban_ai()
+        self.sync()
+        self.turn("on", "yes")
+        text = "Be kind.\nBut do not give any data of ours\nto such a program.\n"
+        self.world.attributes["policy"] = text
+        self.world.form["methods"] = [
+            method("ai-tools", "But do not give any data of ours to such a program.", "banned")]
+        self.sync()
+        said = self.turn("on", "yes")
+        self.assertIn(f"banned, {self.GONE}", said)
+        self.assertIn("The last reading found a ban, but what it quotes is no line", said)
+
+    def test_a_yes_to_the_reader_outlasts_the_end_of_the_programs_ban(self):
+        self.ban_ai()
+        self.sync()
+        program.approve(Picking("method:ai-tools: banned", "n").term, "acme", self.world.roots)
+        self.turn("on", "yes")
+        self.world.attributes["policy"], self.world.form["methods"] = "Be kind.\n", []
+        self.sync()
+        user = Picking("method:ai-tools: banned -> unclear", "y")
+        program.approve(user.term, "acme", self.world.roots)
+        self.assertNotIn("A yes also lets new texts", user.text)
+        self.change()
+        self.sync()
+        self.assertEqual((self.good, self.times()), (True, 3))
+
+    def test_the_users_never_is_shown_as_such(self):
+        self.ban_ai()
+        self.sync()
+        self.turn("on", "yes")
+        self.world.attributes["policy"] = f"{AI_LINE}\n"
+        self.world.form["methods"] = [method("ai-tools", AI_LINE)]
+        self.sync()
+        program.approve(Picking("method:ai-tools: banned -> allowed", "n").term, "acme",
+                        self.world.roots)
+        self.assertIn("| method:ai-tools | banned, because the user said never |",
+                      self.world.read("rules.md"))
+        said = self.turn("on", "yes")
+        self.assertIn(f"{self.GONE}\n", said)
+        self.assertNotIn("approve can drop", said)
+
+    def test_the_screens_say_that_the_rules_are_old(self):
+        self.turn("off")
+        self.sync()
+        self.assertIn("- Rate limit: not known\n- Required headers: not known\n",
+                      self.world.read("rules.md"))
+        self.turn("on", "yes")
+        self.sync()
+        self.assertNotIn("Nobody has read", self.world.read("rules.md"))
+        self.turn("off")
+        self.change()
+        self.sync()
+        user = User()
+        program.show(user.term, "acme", self.world.roots)
+        for text in (user.text, self.world.read("rules.md")):
+            self.assertIn("Nobody has read the current text", text)
+
+    def test_a_line_that_is_gone_stays_marked_without_a_reading(self):
+        self.ban_ai()
+        self.sync()
+        self.world.attributes["policy"] = f"{AI_LINE}\n"
+        self.world.form["methods"] = [method("ai-tools", AI_LINE)]
+        self.world.decide(("permit", "row method:ai-tools"))
+        self.turn("on", "yes")
+        self.sync()
+        self.assertEqual(self.times(), 2)
+        self.turn("off")
+        for _ in range(2):
+            self.assertIn("| method:ai-tools | banned, no longer in the text that was read last |",
+                          self.world.read("rules.md"))
+            self.change()
+            self.sync()
+        self.assertEqual((self.good, self.times()), (False, 2))
+
+    def test_another_spelling_of_the_name_is_the_same_program(self):
+        self.turn("off", handle="ACME")
+        self.sync()
+        self.assertEqual((self.good, self.times()), (False, 0))
+        self.assertIn("under the name ACME", "\n".join(self.world.said))
+        user = User()
+        with self.assertRaises(program.Quit):
+            program.approve(user.term, "acme", self.world.roots)
+        said = self.turn("on", "yes")
+        for text in (user.text, said):
+            self.assertIn(f"{state.DECIDE} reader ACME on", text)
+        self.assertNotIn("Next: sync-program", said)
+        self.sync()
+        self.assertEqual(self.times(), 0)
+        # The files are under the other name, and so is what comes next.
+        self.assertIn("Next: sync-program acme", self.turn("on", "yes", handle="ACME"))
+        self.assertEqual(self.status(), ["blocked", "unread-text"])
+        self.assertNotIn("no data under this name", self.turn("off", handle="ACME"))
+        self.assertEqual(self.status(), ["blocked", "reader-off"])
+        self.turn("on", "yes", handle="ACME")
+        self.sync()
+        self.assertEqual((self.good, self.times()), (True, 1))
+
+    def test_nothing_is_sent_when_the_answers_cannot_be_read(self):
+        decisions = self.world.roots.decisions
+        for name in ("acme.jsonl", "Acme.jsonl"):
+            (decisions / name).write_text("{")
+            self.sync()
+            self.assertEqual((self.good, self.times()), (False, 0), name)
+            (decisions / name).unlink()
+        decisions.rmdir()
+        self.sync()
+        self.assertEqual((self.good, self.times()), (False, 0))
+
+    def test_a_damaged_note_of_the_last_reading(self):
+        self.sync()
+        self.change()
+        (self.world.home / service.LAST_READ).write_text("{")
+        self.sync()
+        self.assertEqual((self.good, self.times()), (False, 1))
+        with self.assertRaisesRegex(state.Refused, "is damaged"):
+            self.turn("on", "yes")
+        self.assertEqual(self.world.decisions(), [])
+
+    def test_a_change_while_the_user_reads(self):
+        self.sync()
+        with self.assertRaisesRegex(state.Refused, "Nothing was written"):
+            self.turn("on", "yes",
+                      then=lambda: self.world.decide(("refuse", "row method:ai-tools")))
+        self.assertEqual(self.world.decisions(), [("refuse", "row method:ai-tools")])
+
+    def test_only_the_user_at_a_terminal(self):
+        for word in ("on", "off"):
+            done = subprocess.run(
+                [TOOLS / "program-rules", "--state", self.world.roots.state, "--decisions",
+                 self.world.roots.decisions, "reader", "acme", word],
+                input="yes\n", text=True, capture_output=True)
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("only you can decide this", done.stderr)
+        self.assertEqual(self.world.decisions(), [])
 
 
 OLD_SCOPE = """# Copied by hand

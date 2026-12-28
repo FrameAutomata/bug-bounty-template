@@ -167,15 +167,31 @@ sync-program <handle>
 sudo /run/current-system/sw/bin/program-rules import <handle> ~/bug-bounty/<program>
 ```
 
-`<handle>` is the program's name in its HackerOne address. The first command asks
-HackerOne only, never the program's own hosts. The second shows what it found, with the
-line behind each rule. Then `all` accepts what is clear and asks one by one about the
-rest, `pick` asks about everything, and `quit` writes nothing. Compare the list with the
-program's page on HackerOne before you accept it.
+`<handle>` is the program's name in its HackerOne address. The first command fetches the
+program from HackerOne, never from the program's own hosts, and **gives its text to
+Claude**, who picks out the rules: the policy, the notes on assets, the exclusions and the
+announcements. If the program does not want its data in an AI, say so before the first
+sync, and none of its text is sent:
+
+```bash
+sudo /run/current-system/sw/bin/program-rules reader <handle> off
+```
+
+The second command shows what the sync found, with the line behind each rule. Then `all`
+accepts what is clear and asks one by one about the rest, `pick` asks about everything,
+and `quit` writes nothing. Compare the list with the program's page on HackerOne before
+you accept it.
 
 - **AI tools** are always a question of their own, because silence is no permission.
-  Until you say yes, nothing can be sent. The question comes back only when the lines
-  about it change.
+  Until you say yes, nothing can be sent to its hosts. The question comes back only when
+  the lines about it change. If you say never, or the policy bans AI tools, new text of
+  the program is no longer given to Claude either. A yes to AI tools ends that. Once the
+  text has changed, `approve` cannot ask you about them, so turn the reader on first
+  (next point).
+- **Without a reader**, hosts and exclusions still come from HackerOne, but testing stops
+  as soon as there is text that nobody has read. To start it again, run
+  `program-rules reader <handle> on` the same way, then `sync-program <handle>`. That
+  holds until there is a new ban.
 - **Hosts.** `all` takes over the hosts that both HackerOne and your `scope.txt` have.
   One that only HackerOne has is skipped: say yes to it under `pick`. One that only your
   file has is left out, unless you say that it is your own machine. Your `!` lines all
@@ -204,8 +220,8 @@ means no until you answer.
   than 24 hours, or a failed sync, stops all testing there until `sync-program <handle>`
   works again.
 - A new restriction holds at once. New hosts, paths and permissions wait for you, and so
-  do restrictions that went away. The first command shows them, the second lets you
-  decide:
+  do restrictions that went away. A host or repo that HackerOne removed and lists again
+  counts as new. The first command shows them, the second lets you decide:
 
   ```bash
   program-rules show <handle>
@@ -225,6 +241,9 @@ means no until you answer.
   `check-scope` only. No guard can see which bug a request is looking for.
 - The policy is read by a model, and searched for telling words. A ban that both miss
   goes unnoticed, so read the policy once yourself.
+- `reader <handle> off` holds for the scope service. A Claude Code session that you start
+  in the folder is told to leave the program's texts alone, but nothing stops it from
+  reading them.
 - Some programs also take reports on assets that they do not list. No such host is ever
   added by itself.
 

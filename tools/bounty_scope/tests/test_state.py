@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from bounty_scope import state
+from bounty_scope import program, state
 
 
 def host(entry, type="URL", **more):
@@ -31,8 +31,11 @@ def quote(text, by="reader", verdict="allowed", line=7):
 
 
 def row(id, verdict, basis="line", sha="s1", evidence=(), unless=None):
+    """With `unless`, each line that says the verdict names an exception."""
+    evidence = [{**e, "unless": True} if unless and e["verdict"] == verdict else e
+                for e in evidence]
     return {"id": id, "kind": id.split(":")[0], "verdict": verdict, "unless": unless,
-            "evidence": list(evidence), "basis": basis, "approval_sha": sha}
+            "evidence": evidence, "basis": basis, "approval_sha": sha}
 
 
 def generated(**more):
@@ -53,7 +56,15 @@ def built(*rows, rate=None, headers=(), stands=(), **more):
 
 
 def said(act, key, sha=None):
+    """Without a sha, an `allow` is for an entry that the table has had from the first."""
+    if act == "allow" and sha is None:
+        sha = state.digest([key, ""])
     return {"at": "2026-12-01T00:00:00Z", "act": act, "key": key, "sha": sha}
+
+
+def was(item):
+    """The earlier lines that a question shows, and whether each still stands."""
+    return [(q["quote"], q["stands"]) for q in item["was_quotes"]]
 
 
 class Merge(unittest.TestCase):
@@ -78,7 +89,8 @@ class Merge(unittest.TestCase):
     def accept(self, key, act=None):
         item = self.item(key)
         self.assertIsNotNone(item, f"{key} is not pending")
-        self.decisions.append(said(act or item["yes"], key, item["sha"]))
+        [answer] = program.answers([(item, act or item["yes"])], 0)
+        self.decisions.append(answer)
 
     def entries(self, active, what="hosts"):
         return [x["entry"] for x in active[what]]
@@ -113,6 +125,60 @@ class Hosts(Merge):
     def test_a_decision_for_something_never_in_the_table_adds_nothing(self):
         self.decisions = [said("allow", "host evil.example"), said("permit", "host evil.example")]
         self.assertEqual(self.merge()["hosts"], [])
+
+    def test_an_entry_that_comes_back_waits_again(self):
+        for what, key, entry in (
+                ("hosts", "host a.acme.test", host("a.acme.test")),
+                ("hosts", "host https://b.acme.test/api", host("https://b.acme.test/api")),
+                ("repos", "repo github.com/acme/app", repo("github.com/acme/app"))):
+            self.decisions, self.previous, table = [], None, generated(**{what: [entry]})
+            self.merge(table)
+            self.assertIsNone(self.item(key)["was"])
+            self.accept(key)
+            for _ in range(3):  # as long as it is listed, the yes holds
+                self.assertEqual(len(self.merge(table)[what]), 1, key)
+            for _ in range(2):
+                self.assertEqual((self.merge()[what], self.pending["items"]), ([], []))
+                for _ in range(2):
+                    self.assertEqual(self.merge(table)[what], [], key)
+                    self.assertEqual((self.item(key)["was"], self.item(key)["ask"]),
+                                     ("lapsed", "all"))
+                self.accept(key)
+                self.assertEqual(len(self.merge(table)[what]), 1, key)
+                self.assertEqual(self.pending["items"], [])
+
+    def test_a_host_that_was_excluded_meanwhile_waits_again(self):
+        table = generated(hosts=[host("a.acme.test")])
+        self.merge(table)
+        self.accept("host a.acme.test")
+        self.merge(generated(denied=[denied("a.acme.test")]))
+        self.assertEqual(self.merge(table)["hosts"], [])
+        self.accept("host a.acme.test", "drop")
+        self.assertEqual(self.merge(table)["hosts"], [])
+        self.accept("host a.acme.test", "allow")
+        self.assertEqual(self.entries(self.merge(table)), ["a.acme.test"])
+
+    def test_a_change_of_its_row_asks_nothing_about_a_host(self):
+        self.merge(generated(hosts=[host("a.acme.test")]))
+        self.accept("host a.acme.test")
+        other = {**host("a.acme.test"), "asset": "99", "pays": False}
+        active = self.merge(generated(hosts=[other]))
+        self.assertEqual([(h["entry"], h["pays"]) for h in active["hosts"]],
+                         [("a.acme.test", False)])
+
+    def test_a_skipped_host_that_comes_back_stays_skipped(self):
+        table = generated(hosts=[host("a.acme.test")])
+        self.merge(table)
+        self.accept("host a.acme.test", "skip")
+        self.merge()
+        self.assertEqual((self.merge(table)["hosts"], self.pending["items"]), ([], []))
+        self.assertEqual(self.answered(), [("host a.acme.test", "skip", "allow", "pick")])
+
+    def test_own_host_does_not_lapse(self):
+        self.decisions = [said("own", "host a.lab.localhost")]
+        table = generated(hosts=[host("a.lab.localhost")])
+        for each in (None, table, None, table):
+            self.assertEqual(self.entries(self.merge(each)), ["a.lab.localhost"])
 
     def test_skipped_host_is_silent(self):
         self.decisions = [said("skip", "host *.acme.test")]
@@ -349,6 +415,163 @@ class Lines(Merge):
         self.accept("line s1")
         self.assertEqual(self.merge(text=built(denied_hosts=[first, second]))["denied"], [])
 
+    def test_a_yes_to_a_line_opens_only_what_its_question_named(self):
+        """The last reading left the second thing out, so another question holds it."""
+        words = ["do not hesitate to test it."]
+        for more, name in (({}, "host pay.acme.test"),
+                           ({"denied_paths": [path("a.acme.test", "/pay")]},
+                            "path a.acme.test /pay"),
+                           ({"rate": 1}, "rate none")):
+            self.setUp()
+            both = self.text("shop.acme.test", *([] if more else ["pay.acme.test"]))
+            line = {k: both["denied_hosts"][0][k] for k in ("source", "line", "quote", "sha")}
+            if "rate" in more:
+                both["rates"] = [{**line, "link": "", "rate": 1}]
+            both["denied_paths"] = [{**x, **line} for x in more.get("denied_paths", ())]
+            self.merge(text=both)
+            one = {**self.text("shop.acme.test"), "lines": {("policy", words[0])}}
+            self.merge(text=one)
+            self.assertEqual(self.item("line s1")["takes"], ["host shop.acme.test"])
+            self.accept("line s1")
+            for _ in range(2):
+                active = self.merge(text=one)
+                self.assertNotIn("shop.acme.test", self.entries(active, "denied"))
+                self.assertTrue(self.item(name)["still"], name)
+                self.assertEqual((self.entries(active, "denied"), len(active["paths"]),
+                                  active["rate"]),
+                                 (["pay.acme.test"] if not more else [],
+                                  int("denied_paths" in more), more.get("rate")))
+
+    def reasons(self, *numbers):
+        words = {1: "Leave x alone.", 2: "Never test x.", 3: "Hands off x."}
+        return [{"entry": "x.acme.test", "why": "text", "source": "policy", "link": "", "line": n,
+                 "quote": words[n], "sha": f"s{n}"} for n in numbers]
+
+    def test_each_reason_for_an_exclusion_is_kept(self):
+        """A second line took the place of the first, which went unnoticed from then on."""
+        first = ["leave x alone."]
+        for steps in (((1,), (2,), ()), ((1, 2), ())):
+            self.setUp()
+            for found in steps:
+                self.merge(text=built(denied_hosts=self.reasons(*found), stands=first))
+            asks = self.item("host x.acme.test")
+            self.assertEqual((asks["ask"], asks["still"]), ("pick", True))
+            self.assertEqual(sorted(was(asks)),
+                             [("Leave x alone.", True), ("Never test x.", False)])
+        # With one mistake of the reader only: the user lifts the line that is on the screen.
+        self.setUp()
+        for found in ((1,), (2,)):
+            self.merge(text=built(denied_hosts=self.reasons(*found), stands=first))
+        self.accept("line s2")
+        for _ in range(2):
+            active = self.merge(text=built(denied_hosts=self.reasons(2), stands=first))
+            self.assertEqual(self.entries(active, "denied"), ["x.acme.test"])
+        self.assertEqual(was(self.item("host x.acme.test")), [("Leave x alone.", True)])
+        self.accept("host x.acme.test")
+        for _ in range(2):
+            active = self.merge(text=built(denied_hosts=self.reasons(2), stands=first))
+            self.assertEqual(active["denied"], [])
+
+    def test_the_tables_exclusion_waits_behind_a_line(self):
+        for order in ("line first", "table first"):
+            self.setUp()
+            table = generated(denied=[denied("x.acme.test")])
+            self.merge(table, built(denied_hosts=self.reasons(*[2] * (order == "line first"))))
+            self.merge(text=built(denied_hosts=self.reasons(2)))
+            self.accept("line s2")
+            active = self.merge(text=built(denied_hosts=self.reasons(2)))
+            self.assertEqual(self.entries(active, "denied"), ["x.acme.test"], order)
+            self.accept("host x.acme.test")
+            self.assertEqual(self.merge(text=built(denied_hosts=self.reasons(2)))["denied"], [])
+
+    def test_a_line_that_goes_does_not_stand_for_the_table(self):
+        self.merge(generated(denied=[denied("x.acme.test")]), built(denied_hosts=self.reasons(1)))
+        for found in ((1,), (2,), (2, 3)):
+            self.merge(text=built(denied_hosts=self.reasons(*found)))
+        self.accept("line s2")
+        self.accept("line s3")
+        text = built(denied_hosts=self.reasons(2, 3))
+        for _ in range(2):
+            self.assertEqual(self.entries(self.merge(text=text), "denied"), ["x.acme.test"])
+        self.accept("host x.acme.test")
+        for _ in range(2):
+            self.assertEqual(self.merge(text=text)["denied"], [])
+        # The line that went comes back in the same words and is lifted. The table is not.
+        self.setUp()
+        self.merge(generated(denied=[denied("x.acme.test")]), built(denied_hosts=self.reasons(1)))
+        for found in ((), (1,)):
+            self.merge(text=built(denied_hosts=self.reasons(*found)))
+        self.accept("line s1")
+        active = self.merge(text=built(denied_hosts=self.reasons(1)))
+        self.assertEqual(self.entries(active, "denied"), ["x.acme.test"])
+
+    def test_all_that_the_table_had_out_waits_for_its_own_yes(self):
+        """Names below an excluded host and paths come from the table too."""
+        table = generated(denied=[denied("*.x.acme.test", "below"), denied("y.test", "parent")],
+                          paths=[path("a.acme.test", "/pay")])
+        line = {k: self.reasons(1)[0][k] for k in ("source", "link", "line", "quote", "sha")}
+        text = built(
+            denied_hosts=[{**line, "entry": e, "why": "text"} for e in ("*.x.acme.test", "y.test")],
+            denied_paths=[{**path("a.acme.test", "/pay"), **line}])
+        for found in (table, None):
+            self.merge(found, text)
+        self.merge()
+        self.merge(text=text)
+        self.accept("line s1")
+        for _ in range(2):
+            active = self.merge(text=text)
+            self.assertEqual(self.entries(active, "denied"), ["*.x.acme.test", "y.test"])
+            self.assertEqual(len(active["paths"]), 1)
+        for key in ("host *.x.acme.test", "host y.test", "path a.acme.test /pay"):
+            self.accept(key)
+        active = self.merge(text=text)
+        self.assertEqual((active["denied"], active["paths"]), ([], []))
+
+    def test_a_question_about_a_line_says_that_the_table_goes_too(self):
+        for table in (generated(), generated(denied=[denied("x.acme.test")])):
+            self.setUp()
+            self.merge(table, built(denied_hosts=self.reasons(1)))
+            self.merge(text=built(stands=["leave x alone."]))
+            asks = self.item("host x.acme.test")
+            self.assertEqual((asks["still"], asks["table"]), (True, bool(table["denied"])))
+            self.assertEqual("HackerOne's own list had it out too, and no longer does. A yes drops"
+                             " that as well." in list(program.remarks(asks)), bool(table["denied"]))
+
+    def test_only_the_last_of_the_lines_that_are_gone_is_kept(self):
+        """A line that is reworded every week would leave one question for each week."""
+        for found in ((1,), (2,), (3,), (3,)):
+            active = self.merge(text=built(denied_hosts=self.reasons(*found)))
+        self.assertEqual([x["quote"] for x in active["denied"][0]["also"]], ["Never test x."])
+        self.accept("line s3")
+        self.merge(text=built(denied_hosts=self.reasons(3)))
+        self.assertEqual(was(self.item("host x.acme.test")), [("Never test x.", False)])
+
+    def test_the_users_own_deny_does_not_hide_one_of_the_program(self):
+        self.merge(generated(denied=[denied("x.acme.test")]))
+        self.decisions.append(said("deny", "host x.acme.test"))
+        for _ in range(2):
+            self.merge()
+        self.decisions.append(said("drop", "host x.acme.test"))
+        self.assertEqual(self.entries(self.merge(), "denied"), ["x.acme.test"])
+        self.accept("host x.acme.test")
+        self.assertEqual(self.merge()["denied"], [])
+
+    def test_a_path_that_is_only_unclear_now_stays_denied(self):
+        line = {"source": "policy", "link": "", "line": 1, "quote": "No /pay here.", "sha": "s1"}
+        now = ["no /pay here."]
+        self.merge(text=built(denied_paths=[{**path("a.acme.test", "/pay"), **line}], stands=now))
+        unclear = built(denied_paths=[{**path("a.acme.test", "/pay", "unclear"), **line}],
+                        stands=now)
+        for _ in range(2):
+            self.assertEqual([p["verb"] for p in self.merge(text=unclear)["paths"]], ["deny"])
+            asks = self.item("path a.acme.test /pay")
+            self.assertEqual((asks["ask"], asks["held"]), ("pick", "milder"))
+            self.assertEqual(program.headline(asks), "path a.acme.test /pay: the last reading finds"
+                             " its line milder. It stays blocked.")
+        self.accept("path a.acme.test /pay")
+        for _ in range(2):
+            self.assertEqual([p["verb"] for p in self.merge(text=unclear)["paths"]], ["unclear"])
+
     def test_a_yes_to_a_line_lapses_when_it_takes_away_more(self):
         self.merge(text=self.text("shop.acme.test"))
         self.accept("line s1")
@@ -379,6 +602,17 @@ class Lines(Merge):
         text["rates"].append({**text["rates"][0], "rate": 1, "sha": "move"})
         self.merge(text=text)
         self.assertEqual(self.item("line s1")["takes"], ["host shop.acme.test", "rate 3"])
+
+    def test_a_yes_to_a_rate_holds_when_only_the_lines_around_it_changed(self):
+        """The same words are no earlier limit beside themselves."""
+        line = {"source": "policy", "link": "", "line": 1, "quote": "5 a second", "rate": 5}
+        self.merge(text=built(rates=[{**line, "sha": "s1"}]))
+        now = built(rates=[{**line, "sha": "s2"}], stands=["5 a second"])
+        self.assertEqual(len(self.merge(text=now)["rates"]), 1)
+        self.accept("line s2")
+        for _ in range(2):
+            self.assertIsNone(self.merge(text=now)["rate"])
+            self.assertEqual(self.pending["items"], [])
 
     def test_only_the_line_that_sets_the_rate_is_asked(self):
         text = built(rate=5)
@@ -499,8 +733,8 @@ class Rows(Merge):
             for id in ("type:xss", "type:other-9"):
                 self.assertEqual(self.verdict(active, id), "banned")
                 item = self.item(f"row {id}")
-                self.assertEqual((item["ask"], item["still"], item["was_quotes"]),
-                                 (ask, bool(stands), [ban]))
+                self.assertEqual((item["ask"], item["still"], was(item)),
+                                 (ask, bool(stands), [(ban["quote"], bool(stands))]))
 
     def test_the_old_line_is_shown_only_when_it_is_another(self):
         """A second sync without a change showed every waiting line twice."""
@@ -509,7 +743,477 @@ class Rows(Merge):
             self.merge(text=built(row(self.AI, "allowed", evidence=[may])))
         self.assertNotIn("was_quotes", self.item(f"row {self.AI}"))
         self.merge(text=built(row(self.AI, "allowed", sha="s2", evidence=[quote("Use AI.")])))
-        self.assertEqual(self.item(f"row {self.AI}")["was_quotes"], [may])
+        self.assertEqual(was(self.item(f"row {self.AI}")), [(may["quote"], False)])
+
+    def test_a_line_that_limits_is_shown_when_the_last_reading_left_it_out(self):
+        may, limit = quote("You may use AI."), quote("Not on our staff.", verdict="unclear")
+        both = {"stands": ("you may use ai.", "not on our staff.")}
+        self.merge(text=built(row(self.AI, "unclear", evidence=[may, limit]), **both))
+        self.merge(text=built(row(self.AI, "allowed", sha="s2", evidence=[may]), **both))
+        waits = self.item(f"row {self.AI}")
+        self.assertEqual((was(waits), waits["still"], waits["ask"]),
+                         ([(may["quote"], True), (limit["quote"], True)], True, "alone"))
+        self.assertIn("but the old line still stands", program.headline(waits))
+
+    def heading_changes(self, before, after, **more):
+        """The same item under another heading: its words stay, what they say does not."""
+        item = quote("AI tools such as language models")
+        self.merge(text=built(row(self.AI, before, evidence=[{**item, "verdict": before}])))
+        self.accept(f"row {self.AI}", "permit")
+        text = built({**row(self.AI, after, evidence=[{**item, "verdict": after}]), **more})
+        return self.verdict(self.merge(text=text), self.AI)
+
+    def test_a_yes_lapses_when_the_same_words_say_something_stricter(self):
+        for before, after in (("allowed", "banned"), ("allowed", "unclear"),
+                              ("unclear", "banned")):
+            self.setUp()
+            self.assertEqual(self.heading_changes(before, after), after)
+            back = built(row(self.AI, before, evidence=[quote("AI tools such as language models")]))
+            self.assertNotEqual(self.verdict(self.merge(text=back), self.AI), "allowed")
+        self.setUp()  # the same at the very next snapshot after the first
+        self.previous = {"snapshot": "snap1"}
+        self.assertEqual(self.heading_changes("allowed", "banned"), "banned")
+        self.setUp()  # the reader sees no difference, but there is one
+        self.assertEqual(self.heading_changes("unclear", "unclear", claims=["do not use:"]),
+                         "unclear")
+
+    def test_a_yes_holds_when_the_same_words_say_something_milder(self):
+        self.assertEqual(self.heading_changes("unclear", "allowed"), "allowed")
+        self.setUp()
+        self.assertEqual(self.heading_changes("banned", "unclear"), "allowed")
+
+    def test_a_no_holds_for_the_words_whatever_else_changes(self):
+        item = [quote("AI tools such as language models")]
+        for id in (self.AI, "type:ssrf"):
+            self.setUp()
+            self.merge(text=built(row(id, "unclear", evidence=item)))
+            self.accept(f"row {id}", "refuse")
+            for verdict in ("allowed", "unclear", "banned", "unclear"):
+                text = built({**row(id, verdict, evidence=item), "claims": [f"now {verdict}"]})
+                self.assertEqual(self.verdict(self.merge(text=text), id), "banned")
+            self.previous = {"snapshot": "later"}  # the state was lost
+            self.assertEqual(self.verdict(self.merge(text=text), id), "banned")
+
+    def test_dropping_the_programs_ban_does_not_take_the_users_no_back(self):
+        silent = built(row(self.AI, "unclear", "default"))
+        self.merge(text=silent)
+        self.accept(f"row {self.AI}", "refuse")
+        self.merge(text=built(row(self.AI, "banned", sha="s2", evidence=[quote("No AI.")])))
+        active = self.merge(text=silent)
+        self.assertEqual(self.verdict(active, self.AI), "banned")
+        other = built(row(self.AI, "unclear", sha="s3", evidence=[quote("Mail us.")]))
+        self.merge(text=other)
+        self.accept(f"row {self.AI}", "drop")
+        self.merge(text=other)
+        active = self.merge(text=silent)
+        self.assertEqual(self.verdict(active, self.AI), "banned")
+        bans = state.bans(state.Said(self.decisions), active["rows"])
+        self.assertEqual([why for why, *_ in bans], ["refused"])
+
+    def test_the_users_no_does_not_hide_an_older_ban(self):
+        """The ban left the text and waits to be dropped. The no about the words that are there
+        now lies on top of it, and when those words go, the ban is still there."""
+        for id in (self.AI, "method:manual", "type:ssrf"):
+            self.setUp()
+            limit, ban = quote("Ask us first."), quote("Never do it.")
+            few = built(row(id, "unclear", evidence=[limit]))
+            self.merge(text=few)
+            self.accept(f"row {id}", "refuse")
+            self.merge(text=built(row(id, "banned", sha="s2", evidence=[limit, ban])))
+            for _ in range(2):
+                active = self.merge(text=few)
+                self.assertEqual(self.verdict(active, id), "banned")
+                [asks] = [i for i in self.pending["answered"] if i["key"] == f"row {id}"]
+                self.assertEqual((asks["said"], [q for q, _ in was(asks)], asks["still"]),
+                                 ("refuse", [limit["quote"], ban["quote"]], False))
+                self.assertIn('An older rule is held too, by the lines after "still there" or'
+                              ' "before". A yes sets it aside as well.',
+                              list(program.remarks(asks)))
+            other = built(row(id, "unclear", sha="s3", evidence=[quote("Mail us.")]))
+            self.assertEqual(self.verdict(self.merge(text=other), id), "banned")
+            self.assertEqual(self.item(f"row {id}")["yes"], "drop")
+            self.merge(text=few)
+            self.decisions += program.answers([(i, "permit") for i in self.pending["answered"]], 0)
+            self.assertEqual(self.verdict(self.merge(text=few), id), "allowed")
+
+    def test_a_permission_that_waits_is_not_gone_while_its_line_stands(self):
+        """Silence allows testing by hand, so nothing would wait without the line."""
+        may = quote("Test by hand on weekdays.")
+        self.merge(text=built(row("method:manual", "allowed", evidence=[may])))
+        silent = row("method:manual", "allowed", "silence", sha="s2")
+        self.merge(text=built(silent, stands=["test by hand on weekdays."]))
+        waits = self.item("row method:manual")
+        self.assertEqual((waits["yes"], waits["still"], waits["ask"]), ("drop", True, "pick"))
+        self.merge(text=built(silent))
+        waits = self.item("row method:manual")
+        self.assertEqual((waits["yes"], waits["still"], waits["ask"]), ("drop", False, "all"))
+
+    def test_a_line_that_a_stricter_one_replaced_is_not_forgotten(self):
+        """The reader quoted only the newer line, but the older one still stands."""
+        older = {"banned": quote("Leave XSS alone.", verdict="banned"),
+                 "not_rewarded": quote("XSS pays nothing.", verdict="not_rewarded")}
+        for verdict, first in older.items():
+            self.setUp()
+            stands = [first["quote"].lower()]
+            newer = quote("Do not test for XSS.", verdict="banned")
+            listed = row("type:xss", "allowed", basis="listed", sha="none")
+            self.merge(text=built(row("type:xss", verdict, evidence=[first]), stands=stands))
+            active = self.merge(text=built(row("type:xss", "banned", sha="s2", evidence=[newer]),
+                                           stands=[*stands, "do not test for xss."]))
+            [now] = active["rows"]
+            self.assertEqual(now["evidence"], [newer, {**first, "earlier": True}])
+            for _ in range(2):
+                self.merge(text=built(listed, stands=stands))
+                asks = self.item("row type:xss")
+                self.assertEqual((asks["yes"], asks["ask"], asks["still"], was(asks)),
+                                 ("drop", "pick", True,
+                                  [(newer["quote"], False), (first["quote"], True)]))
+            self.merge(text=built(listed))
+            self.assertEqual(self.item("row type:xss")["ask"], "all")
+        # A yes to the newer line sees the older one.
+        self.setUp()
+        self.merge(text=built(row("type:xss", "not_rewarded", evidence=[first]), stands=stands))
+        ask = quote("Tell us first about XSS.", verdict="unclear")
+        self.merge(text=built(row("type:xss", "unclear", sha="s2", evidence=[ask]), stands=stands))
+        self.assertEqual(self.item("row type:xss")["quotes"],
+                         [ask, {**first, "earlier": True}])
+
+    def test_what_is_read_beside_an_older_ban_is_not_forgotten(self):
+        """The ban is held after it left the text. One reading then finds a second line, and the
+        next one leaves it out again."""
+        ban, unpaid = quote("Leave XSS alone.", verdict="banned"), quote(
+            "XSS pays nothing.", verdict="not_rewarded")
+        listed = row("type:xss", "allowed", basis="listed", sha="none")
+        stands = ["xss pays nothing."]
+        self.merge(text=built(row("type:xss", "banned", evidence=[ban])))
+        for _ in range(2):
+            self.merge(text=built(row("type:xss", "not_rewarded", sha="s2", evidence=[unpaid]),
+                                  stands=stands))
+            asks = self.item("row type:xss")
+            self.assertEqual((asks["ask"], was(asks)), ("all", [(ban["quote"], False)]))
+        for unread in (False, True, False, False):
+            rows = self.previous["rows"] if unread else [listed]
+            # The text that nobody has read does not have the line, and the next one has it again.
+            self.merge(text=built(*rows, stands=() if unread else stands, unread=unread))
+            if not unread:
+                asks = self.item("row type:xss")
+                self.assertEqual((asks["ask"], asks["still"], was(asks)), (
+                    "pick", True, [(ban["quote"], False), (unpaid["quote"], True)]))
+        self.accept("row type:xss")
+        for _ in range(2):
+            active = self.merge(text=built(listed, stands=stands))
+            self.assertEqual(self.verdict(active, "type:xss"), "allowed")
+
+    def test_a_line_that_is_only_read_milder_keeps_the_question_out_of_all(self):
+        """A ban goes from the text beside it. The line itself never changed."""
+        limit, ban = quote("Tell us about XSS.", verdict="unclear"), quote(
+            "Do not test for XSS.", verdict="banned")
+        both, last = ["tell us about xss.", "do not test for xss."], ["tell us about xss."]
+        mild = row("type:xss", "allowed", basis="listed", sha="s3",
+                   evidence=[{**limit, "verdict": "allowed"}])
+        histories = {
+            "at once": [(row("type:xss", "banned", evidence=[limit, ban]), both)],
+            "later": [(row("type:xss", "banned", evidence=[ban]), both),
+                      (row("type:xss", "unclear", sha="s2", evidence=[limit]), last)],
+            "beside another limit": [
+                (row("type:xss", "unclear", evidence=[limit]), last),
+                (row("type:xss", "unclear", sha="s2", evidence=[
+                    {**limit, "verdict": "allowed"}, quote("Ask.", verdict="unclear")]), last)]}
+        for name, history in histories.items():
+            self.setUp()
+            for found, stands in history:
+                self.merge(text=built(found, stands=stands))
+            for _ in range(2):
+                self.merge(text=built(mild, stands=last))
+                asks = self.item("row type:xss")
+                # What bans it is gone, and the screens say so. That is not true of this line.
+                held, words = ("milder", "the old") if "beside" in name else ("gone", "an older")
+                self.assertEqual((asks["ask"], asks["still"], asks["held"]),
+                                 ("pick", True, held), name)
+                self.assertIn(f", but {words} line", program.headline(asks), name)
+                self.assertIn(("Tell us about XSS.", True), was(asks), name)
+        # A method needs the user's word anyway, so it is still asked, but not under `all`.
+        self.setUp()
+        for verdict, sha in (("unclear", "s1"), ("allowed", "s2"), ("allowed", "s2")):
+            self.merge(text=built(row("method:manual", verdict, sha=sha, evidence=[
+                {**limit, "verdict": verdict}]), stands=last))
+        asks = self.item("row method:manual")
+        self.assertEqual((asks["yes"], asks["ask"], asks["still"], was(asks)),
+                         ("permit", "alone", True, [("Tell us about XSS.", True)]))
+
+    def test_the_strictest_reading_of_a_line_is_remembered(self):
+        """It was read as a permission beside the ban at first, and as a limit later."""
+        limit, ban = quote("Tell us about XSS.", verdict="unclear"), quote(
+            "Do not test for XSS.", verdict="banned")
+        both, last = ["tell us about xss.", "do not test for xss."], ["tell us about xss."]
+        mild = {**limit, "verdict": "allowed"}
+        banned = row("type:xss", "banned", evidence=[ban, mild])
+        self.merge(text=built(banned, stands=both))
+        self.merge(text=built(row("type:xss", "unclear", sha="s2", evidence=[limit]), stands=both))
+        active = self.merge(text=built(row("type:xss", "banned", evidence=[ban]), stands=both))
+        self.assertEqual(active["rows"][0]["evidence"], [ban, {**limit, "earlier": True}])
+        self.assertEqual([x.split(",")[0] for x in program.quoted(active["rows"][0]["evidence"])],
+                         ["| policy 7", "| as it was read before: policy 7"])
+        listed = row("type:xss", "allowed", basis="listed", sha="none")
+        self.merge(text=built(listed, stands=last))
+        asks = self.item("row type:xss")
+        self.assertEqual((asks["ask"], asks["still"], asks["held"]), ("pick", True, "gone"))
+
+    def test_an_older_reading_does_not_replace_a_field_of_hackerone(self):
+        """No yes lifts what a field excludes. The same line was read stricter before, and that
+        reading took the place of the field."""
+        field = {**quote("SSRF", "api", "not_rewarded", 1), "source": "exclusion:5"}
+        read, new = {**field, "by": "reader"}, quote("Tell us about SSRF.", verdict="unclear")
+        lines = {("exclusion:5", "ssrf"), ("policy", "tell us about ssrf.")}
+        self.merge(text={**built(row("type:ssrf", "unclear", evidence=[
+            field, {**read, "verdict": "unclear"}])), "lines": lines})
+        for _ in range(2):
+            active = self.merge(text={**built(row("type:ssrf", "unclear", sha="s2", evidence=[
+                field, read, new])), "lines": lines})
+            self.assertIsNone(self.item("row type:ssrf"))
+            self.assertEqual(active["rows"][0]["evidence"],
+                             [field, new, {**read, "verdict": "unclear", "earlier": True}])
+
+    def test_the_words_of_a_field_can_be_about_another_type(self):
+        """Two standards had the same reason. The first one went, the second one moved up, and
+        its reason was taken for a field about the type of the first."""
+        reason = {**quote("Case by case.", "api", "unclear", 1), "source": "standard:1"}
+        line = quote("Ask us about IDOR.", verdict="unclear")
+        lines = {("standard:1", "case by case."), ("policy", "ask us about idor.")}
+        self.merge(text={**built(row("type:idor", "unclear", evidence=[reason, line])),
+                         "lines": lines})
+        self.assertIsNone(self.item("row type:idor"))
+        for _ in range(2):
+            active = self.merge(text={**built(row("type:idor", "unclear", sha="s2", evidence=[
+                line])), "lines": lines})
+            self.assertEqual(active["rows"][0]["evidence"], [line])
+            self.assertEqual(self.item("row type:idor")["yes"], "permit")
+
+    def test_a_heading_that_is_new_is_on_the_screen(self):
+        """The line was read stricter before, under another heading or none. A yes covers the
+        heading that rules it out today, so the screen has to show that one."""
+        item, ask = quote("- XSS", verdict="unclear"), quote("Ask us about XSS.", verdict="unclear")
+        now = {**quote("- XSS", verdict="not_rewarded", line=9), "under": "Out of scope:"}
+        for before in item, {**item, "under": "Tell us first:"}, {**item, "under": now["under"]}:
+            self.setUp()
+            self.merge(text=built(row("type:xss", "unclear", evidence=[before]), stands=["xss"]))
+            for _ in range(2):
+                self.merge(text=built(row("type:xss", "unclear", sha="s2", evidence=[now, ask]),
+                                      stands=["xss", "ask us about xss."]))
+                shown = list(program.quoted(self.item("row type:xss")["quotes"]))
+                self.assertIn('|   read under the heading "Out of scope:"', shown)
+                self.assertIn('| as it was read before: policy 7, reader: "- XSS"', shown)
+                self.assertEqual(sum('"- XSS"' in x for x in shown),
+                                 1 if before.get("under") == now["under"] else 2)
+
+    def test_a_line_that_gets_an_exception_stands_when_another_one_goes(self):
+        line, other = (quote(words, verdict="not_rewarded") for words in (
+            "XSS pays nothing.", "XSS in old browsers pays nothing."))
+        both = ["xss pays nothing.", "xss in old browsers pays nothing."]
+        self.merge(text=built(row("type:xss", "not_rewarded", evidence=[line, other]),
+                              stands=both))
+        for _ in range(2):
+            active = self.merge(text=built(row("type:xss", "not_rewarded", sha="s2", evidence=[
+                line], unless="We like tokens."), stands=both[:1]))
+            asks = self.item("row type:xss")
+            self.assertEqual((asks["ask"], asks["still"], asks["held"]), ("pick", True, "milder"))
+            self.assertIsNone(active["rows"][0]["unless"])
+
+    def test_a_line_in_favour_is_no_older_line_that_stands(self):
+        """HackerOne's list gets the type, and nothing else changes."""
+        welcome, stands = quote("Tell us about SSRF."), ["tell us about ssrf."]
+        self.merge(text=built(row("type:ssrf", "unclear", basis="default", evidence=[welcome]),
+                              stands=stands))
+        for _ in range(2):
+            self.merge(text=built(row("type:ssrf", "allowed", basis="listed", evidence=[welcome]),
+                                  stands=stands))
+            asks = self.item("row type:ssrf")
+            self.assertEqual((asks["yes"], asks["ask"], asks["still"], asks["held"]),
+                             ("drop", "all", False, "waits"))
+            self.assertEqual(program.headline(asks), "type:ssrf: unclear -> allowed")
+
+    def test_an_unclear_line_with_an_exception_promises_nothing(self):
+        ban, now = quote("No XSS.", verdict="banned"), quote("Ask, except for XSS in our app.",
+                                                             verdict="unclear")
+        self.merge(text=built(row("type:xss", "banned", evidence=[ban])))
+        text = built(row("type:xss", "unclear", sha="s2", evidence=[now], unless=now["quote"]))
+        self.merge(text=text)
+        self.assertEqual(list(program.remarks(self.item("row type:xss"))), [])
+        self.accept("row type:xss")
+        self.assertEqual(self.verdict(self.merge(text=text), "type:xss"), "unclear")
+
+    def test_a_line_that_did_not_change_says_nothing_about_one_that_went(self):
+        """HackerOne's own line stands all along. The screens said that the other one does too."""
+        core = {**quote("Clickjacking", "core", "not_rewarded"), "source": "core", "unless": True}
+        ours = quote("Clickjacking pays nothing.", verdict="not_rewarded")
+        lines = {("core", "clickjacking")}
+        self.merge(text=built(row("type:clickjacking", "not_rewarded", evidence=[ours, core])))
+        excused = row("type:clickjacking", "not_rewarded", sha="s2", evidence=[core], unless="X.")
+        active = self.merge(text={**built(excused), "lines": lines})
+        asks = self.item("row type:clickjacking")
+        self.assertEqual((asks["ask"], asks["still"], active["rows"][0]["held"]),
+                         ("all", False, "gone"))
+
+    def test_an_exception_that_comes_is_on_the_screen(self):
+        line = quote("XSS pays nothing.", verdict="not_rewarded")
+        stands = ["xss pays nothing."]
+        self.merge(text=built(row("type:xss", "not_rewarded", evidence=[line]), stands=stands))
+        excused = built(row("type:xss", "not_rewarded", evidence=[line], unless="We like tokens."),
+                        stands=stands)
+        self.merge(text=excused)
+        asks = self.item("row type:xss")
+        self.assertEqual((asks["yes"], asks["ask"], asks["held"]), ("drop", "pick", "milder"))
+        self.assertIn('After a yes it is not rewarded, except: "We like tokens."',
+                      list(program.remarks(asks)))
+        self.accept("row type:xss")
+        self.merge(text=excused)
+        said_ = list(program.remarks(self.item("row type:xss")))
+        self.assertIn('The exception: "We like tokens."', said_)
+        self.assertIn("It depends on the finding, so check-scope asks you each time. A yes means"
+                      " always.", said_)
+        self.accept("row type:xss", "refuse")
+        self.merge(text=excused)
+        [asks] = self.pending["answered"]
+        self.assertIn("It depends on the finding. A yes means always.", list(program.remarks(asks)))
+        # Without an exception nothing depends on anything.
+        self.setUp()
+        plain = built(row("type:xss", "not_rewarded", evidence=[line]), stands=stands)
+        self.merge(text=built(row("type:xss", "unclear", evidence=[{**line, "verdict": "unclear"}]),
+                              stands=stands))
+        self.accept("row type:xss", "refuse")
+        self.merge(text=plain)
+        [asks] = self.pending["answered"]
+        self.assertEqual(list(program.remarks(asks))[0],
+                         "The program does not reward it. A yes means always.")
+
+    def test_a_no_that_ends_is_not_silent(self):
+        """`all` allowed what the user had forbidden, once the line that they judged was gone."""
+        line = quote("XSS only with a proof.", verdict="unclear")
+        ended = "You said never to it. That ended, because the lines about it changed."
+        for now, act in ((row("type:xss", "allowed", basis="listed", sha="none"), "drop"),
+                         (row("type:xss", "unclear", sha="s2", evidence=[quote(
+                             "XSS on Mondays.", verdict="unclear")]), "permit")):
+            self.setUp()
+            self.merge(text=built(row("type:xss", "unclear", evidence=[line])))
+            self.accept("row type:xss", "refuse")
+            self.merge(text=built(row("type:xss", "unclear", evidence=[line])))
+            for _ in range(2):
+                self.merge(text=built(now))
+                asks = self.item("row type:xss")
+                self.assertEqual((asks["yes"], asks["ask"]), (act, "alone" if act == "drop"
+                                                              else "pick"))
+                self.assertIn(ended, list(program.remarks(asks)))
+            self.accept("row type:xss")
+            self.assertEqual(self.verdict(self.merge(text=built(now)), "type:xss"), "allowed")
+        # Once a later answer was given, the old no is no news any more.
+        self.setUp()
+        self.merge(text=built(row("type:xss", "unclear", evidence=[line])))
+        self.accept("row type:xss", "refuse")
+        listed = built(row("type:xss", "allowed", basis="listed", sha="none"))
+        self.merge(text=listed)
+        self.accept("row type:xss")
+        for text in (listed, built(row("type:xss", "banned", sha="s3")), listed):
+            self.merge(text=text)
+        self.assertEqual(self.item("row type:xss")["ask"], "all")
+
+    def test_a_no_that_came_back_to_life_ends_as_loudly(self):
+        """The user had answered since, but then the same lines came back, and so did the no."""
+        line = built(row("type:xss", "unclear", evidence=[quote("Ask us.", verdict="unclear")]))
+        listed = built(row("type:xss", "allowed", basis="listed", sha="none"))
+        self.merge(text=line)
+        self.accept("row type:xss", "refuse")
+        for _ in range(2):
+            self.assertEqual(self.verdict(self.merge(text=line), "type:xss"), "banned")
+            for _ in range(2):
+                self.merge(text=listed)
+                asks = self.item("row type:xss")
+                self.assertEqual((asks["ask"], asks.get("lapsed")), ("alone", True))
+            self.accept("row type:xss")
+            for _ in range(2):
+                self.assertEqual(self.verdict(self.merge(text=listed), "type:xss"), "allowed")
+                self.assertIsNone(self.item("row type:xss"))
+
+    def test_a_no_over_a_line_in_favour_ends_as_loudly(self):
+        """The same words came back under a friendly heading, and so did the no. Then they went,
+        and nothing got milder than what the program itself had said."""
+        ask, like = ([quote("- XSS", verdict=verdict)] for verdict in ("unclear", "allowed"))
+        listed = built(row("type:xss", "allowed", basis="listed", sha="none"))
+        self.merge(text=built(row("type:xss", "unclear", evidence=ask)))
+        self.accept("row type:xss", "refuse")
+        self.merge(text=listed)
+        self.accept("row type:xss")
+        self.assertEqual(self.verdict(self.merge(text=listed), "type:xss"), "allowed")
+        for _ in range(2):
+            friendly = built(row("type:xss", "allowed", basis="listed", evidence=like))
+            self.assertEqual(self.verdict(self.merge(text=friendly), "type:xss"), "banned")
+        for _ in range(2):
+            self.assertEqual(self.verdict(self.merge(text=listed), "type:xss"), "unclear")
+            asks = self.item("row type:xss")
+            self.assertEqual((asks["ask"], asks.get("lapsed")), ("alone", True))
+        self.accept("row type:xss")
+        for _ in range(2):
+            self.assertEqual(self.verdict(self.merge(text=listed), "type:xss"), "allowed")
+            self.assertIsNone(self.item("row type:xss"))
+
+    def test_a_no_stays_when_hackerone_gets_a_field_about_the_type(self):
+        """Nobody is asked about a field, so nothing could say that the no ended."""
+        excuse = "Unless it shows data."
+        for verdict, before, unless in (("unclear", None, None), ("not_rewarded", excuse, None),
+                                        ("not_rewarded", excuse, excuse)):
+            self.setUp()
+            self.merge(text=built(row("type:idor", verdict, unless=before, evidence=[
+                quote("About IDOR.", verdict=verdict)])))
+            self.accept("row type:idor", "refuse")
+            field = {**quote("IDOR", "api", verdict, 1), "source": "exclusion:5"}
+            for _ in range(3):
+                active = self.merge(text=built(row(
+                    "type:idor", verdict, sha="s2", evidence=[field], unless=unless)))
+                self.assertEqual(self.verdict(active, "type:idor"), "banned")
+                self.assertIsNone(self.item("row type:idor"))
+            self.merge(text=built(row("type:idor", "allowed", basis="listed", sha="none")))
+            asks = self.item("row type:idor")
+            self.assertEqual((asks["ask"], asks.get("lapsed")), ("alone", True))
+
+    def test_a_no_to_a_type_that_goes_from_the_text(self):
+        """HackerOne's list gets the type later. Then it was allowed without a word."""
+        line = built(row("type:xss", "unclear", evidence=[quote("Ask us.", verdict="unclear")]))
+        listed = built(row("type:xss", "allowed", basis="listed", sha="none"))
+        for text in (listed, built()):
+            self.setUp()
+            self.merge(text=line)
+            self.accept("row type:xss", "refuse")
+            self.merge(text=line)
+            for now in (built(), built(), text):
+                self.assertEqual(self.verdict(self.merge(text=now), "type:xss"), "unclear")
+                asks = self.item("row type:xss")
+                self.assertEqual((asks["yes"], asks["ask"], asks["lapsed"]),
+                                 ("drop", "alone", True))
+            self.accept("row type:xss")
+            found = [r["verdict"] for r in self.merge(text=text)["rows"]]
+            self.assertEqual(found, [r["verdict"] for r in text["rows"]])
+            self.assertEqual(self.pending["items"], [])
+        # One that the user never spoke about just goes.
+        self.setUp()
+        self.merge(text=line)
+        self.assertEqual((self.merge()["rows"], self.pending["items"]), ([], []))
+
+    def test_a_ban_that_today_is_a_limit_is_gone(self):
+        """The limit stood beside it and still does. That does not make the ban stand."""
+        limit, ban = quote("Ask us.", verdict="unclear"), quote("Never.", verdict="banned")
+        self.merge(text=built(row(self.AI, "banned", evidence=[limit, ban]),
+                              stands=["ask us.", "never."]))
+        few = built(row(self.AI, "unclear", sha="s2", evidence=[limit]), stands=["ask us."])
+        self.merge(text=few)
+        self.assertFalse(self.item(f"row {self.AI}")["still"])
+
+    def test_a_misquote_leaves_no_line_that_could_be_gone(self):
+        nothing = {**quote("", verdict="unclear", line=0), "source": ""}
+        self.merge(text=built(row(self.AI, "unclear", evidence=[nothing])))
+        active = self.merge(text=built(row(self.AI, "allowed", sha="s2",
+                                           evidence=[quote("Use AI.")])))
+        [now] = [r for r in active["rows"] if r["id"] == self.AI]
+        self.assertNotIn("gone", now)
+        self.assertEqual((now["verdict"], now["evidence"]), ("unclear", [quote("Use AI.")]))
 
     def test_a_type_with_an_exception_can_be_settled(self):
         text = built(row("type:ssrf", "not_rewarded", unless="unless it reaches data"))
@@ -676,6 +1380,34 @@ class Limits(Merge):
             with self.assertRaises(ValueError):
                 self.merge(text=built(rate=rate))
 
+    def test_an_unclear_line_about_the_rate_does_not_go_by_itself(self):
+        soft = quote("Be gentle.", verdict="unclear")
+        fine = built(row("limit:rate", "allowed", sha="none"))
+        self.merge(text=built(row("limit:rate", "unclear", evidence=[soft])))
+        for _ in range(2):
+            self.assertEqual(self.verdict(self.merge(text=fine), "limit:rate"), "unclear")
+            asks = self.item("row limit:rate")
+            self.assertEqual((asks["yes"], asks["ask"], was(asks)),
+                             ("drop", "all", [("Be gentle.", False)]))
+        self.accept("row limit:rate")
+        for _ in range(2):
+            self.assertEqual(self.verdict(self.merge(text=fine), "limit:rate"), "allowed")
+            self.assertEqual(self.pending["items"], [])
+
+    def test_each_line_that_asks_for_a_header_is_remembered(self):
+        """The reader quoted only the second line, and then that one went."""
+        first, second = (quote(f"{word} X-Bug.") for word in ("Send", "Put"))
+        lines = ["send x-bug.", "put x-bug."]
+        self.merge(text=built(row("header:X-Bug", "allowed", evidence=[first]), stands=lines[:1]))
+        active = self.merge(text=built(row("header:X-Bug", "allowed", evidence=[second]),
+                                       stands=lines))
+        self.assertEqual(active["rows"][0]["evidence"], [second, {**first, "earlier": True}])
+        for _ in range(2):
+            active = self.merge(text=built(stands=lines[:1]))
+            asks = self.item("row header:X-Bug")
+            self.assertEqual((active["headers"], asks["ask"], was(asks)), (
+                ["X-Bug"], "pick", [("Put X-Bug.", False), ("Send X-Bug.", True)]))
+
     def test_headers_apply_at_once_and_stay(self):
         self.assertEqual(self.merge(text=built(headers=["X-Bug"]))["headers"], ["X-Bug"])
         self.assertEqual(self.merge(text=built(headers=["X-New"]))["headers"], ["X-Bug", "X-New"])
@@ -683,9 +1415,187 @@ class Limits(Merge):
         self.assertEqual(self.merge(text=built(headers=["X-New"]))["headers"], ["X-New"])
 
 
+class Reader(Merge):
+    """Whether the program's text stays away from the model that reads it."""
+
+    def withheld(self, verdict="unclear", sha="s1"):
+        active = self.merge(text=built(row("method:ai-tools", verdict, sha=sha)))
+        told = state.Said(self.decisions)
+        self.bans = state.bans(told, active["rows"])
+        return state.withheld(told, self.bans)
+
+    def turn_on(self):
+        self.decisions.append(said("permit", "reader", state.answer_to(self.bans)))
+
+    def test_silence_does_not_keep_it_away(self):
+        self.assertFalse(self.withheld())
+        self.assertFalse(state.withheld(state.Said([]), []))
+
+    def test_the_users_word(self):
+        self.decisions = [said("refuse", "reader")]
+        self.assertTrue(self.withheld())
+        self.turn_on()
+        self.assertFalse(self.withheld())
+        self.decisions.append(said("refuse", "reader"))
+        self.assertTrue(self.withheld())
+
+    def test_a_no_to_ai_tools(self):
+        self.withheld()
+        self.accept("row method:ai-tools", "refuse")
+        self.assertTrue(self.withheld())
+        # Also when its line is another one now: only another reading could tell.
+        self.assertTrue(self.withheld(sha="s2"))
+        self.turn_on()
+        self.assertFalse(self.withheld(sha="s2"))
+        self.decisions.append({**said("refuse", "row method:ai-tools"), "at": "later"})
+        self.assertTrue(self.withheld(sha="s2"))
+
+    def test_a_yes_to_ai_tools_takes_an_earlier_no_back(self):
+        self.withheld()
+        self.accept("row method:ai-tools", "refuse")
+        self.decisions.append(said("permit", "row method:ai-tools", "s1"))
+        self.assertFalse(self.withheld())
+        self.decisions.insert(0, said("refuse", "reader"))
+        self.assertTrue(self.withheld())  # not the user's word on the text itself
+
+    def test_the_programs_ban_until_the_user_says_otherwise(self):
+        self.assertTrue(self.withheld("banned"))
+        self.turn_on()
+        self.assertFalse(self.withheld("banned"))
+        self.assertTrue(self.withheld("banned", sha="s2"))  # another ban
+
+    def test_a_yes_holds_until_there_is_a_new_ban(self):
+        self.withheld("banned")
+        self.turn_on()
+        for _ in range(3):  # the ban is gone, but nobody dropped it
+            self.assertFalse(self.withheld("allowed", sha="s2"))
+        self.assertFalse(self.withheld("allowed", sha="s3"))
+        self.assertTrue(self.withheld("banned"))  # the same words again are a new one
+
+    def test_a_new_ban_without_its_line(self):
+        """The reader saw one, but misquoted it, so the old row is held in its place."""
+        self.withheld("banned")
+        self.turn_on()
+        text = built({**row("method:ai-tools", "unclear", sha="s2"), "misquoted": "banned"})
+        for _ in range(2):
+            active = self.merge(text=text)
+            self.assertTrue(state.withheld(state.Said(self.decisions),
+                                           state.bans(state.Said(self.decisions), active["rows"])))
+
+    def bans_are(self, *bans, sha="s1", verdict=None, **more):
+        verdict = verdict or ("banned" if bans else "unclear")
+        text = built({**row("method:ai-tools", verdict, sha=sha), "bans": list(bans), **more})
+        told = state.Said(self.decisions)
+        self.bans = state.bans(told, self.merge(text=text)["rows"])
+        return state.withheld(told, self.bans)
+
+    def test_a_yes_holds_for_each_ban_by_itself(self):
+        self.assertTrue(self.bans_are("one", "two"))
+        self.turn_on()
+        self.assertFalse(self.bans_are("one", "two", sha="s2"))  # another line about AI
+        self.assertFalse(self.bans_are("one", sha="s3"))  # one ban less
+        self.assertTrue(self.bans_are("one", "three", sha="s4"))
+        self.turn_on()
+        self.assertFalse(self.bans_are("one", "three", sha="s4"))
+        self.assertTrue(self.bans_are("one", "two", "three", sha="s1"))  # `two` is a new one now
+
+    def test_a_ban_stays_until_the_user_answers_it(self):
+        """Also one without a line, which leaves no rule that could be dropped."""
+        for verdict in ("banned", "unclear"):
+            self.setUp()
+            lost = {"misquoted": "banned", "verdict": verdict}
+            self.assertTrue(self.bans_are("one", **lost))
+            for _ in range(2):
+                self.assertTrue(self.bans_are(sha="s2"))
+            self.turn_on()
+            for _ in range(2):
+                self.assertFalse(self.bans_are(sha="s2"))
+            self.assertTrue(self.bans_are("one", **lost))
+            # A yes to AI tools ends it as well.
+            self.accept("row method:ai-tools", "permit")
+            for sha in ("s1", "s2"):
+                self.assertFalse(self.bans_are(*["one"] * (sha == "s1"), sha=sha, **(
+                    lost if sha == "s1" else {})))
+
+    def test_dropping_a_ban_ends_it_and_no_other(self):
+        self.assertTrue(self.bans_are("one"))
+        self.assertTrue(self.bans_are(sha="s2"))
+        self.accept("row method:ai-tools", "drop")
+        for _ in range(2):
+            self.assertFalse(self.bans_are(sha="s2"))
+        self.assertTrue(self.bans_are("one"))
+        self.assertTrue(self.bans_are("two", sha="s2", verdict="unclear", misquoted="banned"))
+        self.accept("row method:ai-tools", "drop")
+        self.assertTrue(self.bans_are("two", sha="s2", verdict="unclear", misquoted="banned"))
+
+    def test_the_question_names_an_earlier_ban_that_it_does_not_show(self):
+        def warns():
+            asks = self.item("row method:ai-tools")
+            return "An earlier reading found a ban that is not shown here. A yes sets it aside" \
+                " too, so read the policy yourself first." in list(program.remarks(asks))
+
+        self.bans_are("one", verdict="unclear", misquoted="banned")
+        self.assertFalse(warns())  # today's own misquote has a remark of its own
+        self.bans_are(sha="s2")
+        self.assertTrue(warns())
+        self.accept("row method:ai-tools")
+        self.bans_are(sha="s2")
+        self.bans_are(sha="s3")
+        self.assertFalse(warns())
+        # One with its line is held and shown, so it needs no such words. The other one does.
+        shown = {**quote("Never.", verdict="banned"), "ban": "one"}
+        for more in ((), ("two",)):
+            self.setUp()
+            self.bans_are("one", *more, evidence=[shown])
+            self.bans_are(sha="s2")
+            self.assertEqual((self.item("row method:ai-tools")["yes"], warns()),
+                             ("drop", bool(more)))
+
+    def test_the_question_says_when_a_yes_sends_texts_again(self):
+        def sends():
+            both = self.pending["items"] + self.pending["answered"]
+            return next(i["sends"] for i in both if i["key"] == "row method:ai-tools")
+
+        self.bans_are()
+        self.assertFalse(sends())  # nothing keeps them away
+        self.bans_are("one")
+        self.assertTrue(sends())
+        self.turn_on()
+        self.bans_are("one")
+        self.assertFalse(sends())
+        self.bans_are("one", "two", sha="s2", verdict="unclear", misquoted="banned")
+        self.assertEqual((self.item("row method:ai-tools")["yes"], sends()), ("drop", False))
+        self.bans_are(sha="s3")
+        self.assertEqual((self.item("row method:ai-tools")["yes"], sends()), ("drop", True))
+        self.accept("row method:ai-tools", "drop")
+        self.bans_are(sha="s3")
+        self.accept("row method:ai-tools", "refuse")
+        self.bans_are(sha="s3")
+        self.assertTrue(sends())
+        self.bans_are(sha="s4")  # the no was about other lines, but it still counts
+        self.assertTrue(sends())
+
+    def test_a_ban_by_the_heading_alone(self):
+        self.withheld("banned")
+        self.turn_on()
+        self.assertFalse(self.withheld("allowed"))
+        self.assertTrue(self.withheld("banned"))
+
+    def test_a_ban_that_comes_after_a_yes_to_the_users_own_no(self):
+        self.withheld()
+        self.accept("row method:ai-tools", "refuse")
+        self.withheld()
+        self.turn_on()
+        self.assertFalse(self.withheld())
+        self.assertTrue(self.withheld("banned", sha="s2"))
+        self.assertEqual([why for why, *_ in self.bans], ["refused", "banned"])
+        self.turn_on()
+        self.assertFalse(self.withheld("banned", sha="s2"))
+
+
 class Gate(Merge):
-    def gate(self, text, text_sha="t", read_sha="t"):
-        return state.gate(self.merge(text=text), text_sha, read_sha)
+    def gate(self, text, text_sha="t", read_sha="t", off=False):
+        return state.gate(self.merge(text=text), text_sha, read_sha, off)
 
     def codes(self, text, *shas):
         return [r["code"] for r in self.gate(text, *shas)["reasons"]]
@@ -703,6 +1613,7 @@ class Gate(Merge):
         self.decisions = [said("permit", "row method:ai-tools", "s1")]
         for shas in (("t", "u"), ("t", None), (None, None)):
             self.assertEqual(self.codes(self.program(), *shas), ["unread-text"])
+            self.assertEqual(self.codes(self.program(), *shas, True), ["reader-off"])
 
     def test_no_ai_row_at_all_is_closed(self):
         self.assertEqual(self.codes(built()), ["ai-tools"])
