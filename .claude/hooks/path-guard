@@ -808,12 +808,18 @@ def check_url(url, rules):
     print("\t".join(map(shown, min(answers, key=lambda answer: strictest.index(answer[0])))))
 
 
+def in_url(path):
+    """A rule's path as a URL holds it. tools/browsers.py hands it to Burp, so nothing may
+    be left out."""
+    return re.sub(r"[^ -~]", lambda m: "".join(f"%{b:02X}" for b in m[0].encode()), path)
+
+
 def list_rules(rules):
     for ban in rules.bans:
-        print("\t".join(map(shown, (ban.verb, ban.host, ban.path, ban.source))))
+        print("\t".join((ban.verb, ban.host, in_url(ban.path), ban.source)))
     for limit in rules.limits:
         if limit in rules.on(limit.host)[1]:
-            print("\t".join(map(shown, ("allow", limit.host, limit.path, ""))))
+            print("\t".join(("allow", limit.host, in_url(limit.path), "")))
 
 
 def main():

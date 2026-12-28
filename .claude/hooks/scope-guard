@@ -15,7 +15,8 @@
 # folder that sync-program keeps. Files in the project folder can then only add to them.
 # While those rules are old, unread or closed to testing, the tools that send requests
 # are blocked here, and shell commands in traffic-guard. path-guard, beside this file,
-# decides on paths wherever a rule about one exists.
+# decides on paths wherever a rule about one exists. Burp and the browsers get their lists
+# when they start, so after a new exclusion they are blocked until they were restarted.
 #
 # Exit 2 blocks the call and shows Claude the reason; exit 0 hands the call
 # back to the normal permission rules.
@@ -661,6 +662,52 @@ has_paths() {
   return 1
 }
 
+# Goes to `denied`: each excluded host, and `host path` for each rule against a path.
+denied=()
+load_denied() {
+  local listed verb host path
+  ((scope_loaded)) || load_scope
+  denied=("${out_of_scope[@]}")
+  has_paths || return 0
+  listed=$(path_guard --list) || exit 2  # it has said why
+  while IFS=$'\t' read -r verb host path _; do
+    case $verb in deny | unclear) denied+=("$host $path") ;; esac
+  done <<<"$listed"
+}
+
+# Sets REPLY to the reason why the Burp or the browser behind the MCP server $1 may not be
+# used in an imported folder, and to nothing when it was started with all of `denied`. What
+# it lacks, a click or a redirect could still reach. tools/browsers.py keeps the records.
+check_started() {
+  local data=${XDG_DATA_HOME:-${HOME:-}/.local/share}/bug-bounty name='this browser' again port have entry
+  local record=$data/${folder##*/}/started-$1.json
+  REPLY=''
+  [[ -n $handle ]] || return 0
+  # The proxy port says which Burp this folder uses: programs can share one.
+  port=$(jq -er --arg folder "$folder" 'select(.project == $folder) | 8080 + .burp' \
+    "$data/${folder##*/}/config.json" 2>/dev/null) || record=''
+  again='Ask the user to close it, then run `tools/browsers.py start`.'
+  case $1 in
+    burp)
+      name=Burp record=${record:+$data/burp-$port.json}
+      again='Ask the user to close Burp and its browsers, then run `tools/browsers.py burp` and `tools/browsers.py start`.'
+      ;;
+    chromium*)
+      again='Ask the user to close it, then run `tools/browsers.py setup` and `tools/browsers.py start`, and restart Claude or OpenCode.'
+      ;;
+  esac
+  if ! have=$(jq -er '.denied | arrays | join("\n")' "$record" 2>/dev/null); then
+    REPLY="no record says which exclusions $name was started with. $again"
+    return 0
+  fi
+  for entry in "${denied[@]}"; do
+    if [[ $'\n'$have$'\n' != *$'\n'"$entry"$'\n'* ]]; then
+      REPLY="$name was started without the exclusion of $entry, so a click or a redirect could still lead there. $again"
+      return 0
+    fi
+  done
+}
+
 # Keeps the lines for which the function $1 holds, and drops the rest.
 filter_targets() {
   local line kept=0 dropped=0
@@ -717,6 +764,22 @@ if [[ ${1:-} == --list ]]; then
   for entry in "${in_scope[@]}" "${out_of_scope[@]/#/!}"; do
     printf '%s\n' "$entry"
   done
+  exit 0
+fi
+
+# `scope-guard --list-paths` prints the path rules that hold here, as path-guard --list does.
+if [[ ${1:-} == --list-paths ]]; then
+  load_scope
+  if has_paths; then path_guard --list || exit 2; fi
+  exit 0
+fi
+
+# `scope-guard --started <MCP server>` prints why the tools of that Burp or browser are
+# blocked until it was restarted, or an empty line. tools/browsers.py shows it to the user.
+if [[ ${1:-} == --started ]]; then
+  load_denied
+  check_started "${2:-}"
+  printf '%s\n' "$REPLY"
   exit 0
 fi
 
@@ -911,5 +974,22 @@ fi
 if ((!unreadable)) && has_paths; then
   said=$(path_guard <<<"$input" 2>&1) || block "${said:-the path check did not run; failing closed}"
 fi
+
+# Last, what a click, a form or a redirect may lead to: no address stands in the call, and
+# only the lists that Burp and the browser were started with can stop it.
+case $tool in
+  # These read what Burp has, or change a text.
+  mcp__burp__get_* | mcp__burp__output_* | mcp__burp__url_* | mcp__burp__base64_* | mcp__burp__generate_*) ;;
+  mcp__burp__* | mcp__firefox* | mcp__chromium*)
+    if [[ -n $handle ]] && ! only_own; then
+      server=${tool#mcp__}
+      server=${server%%__*}
+      load_denied
+      check_started burp
+      [[ -n $REPLY || $server == burp ]] || check_started "$server"
+      [[ -z $REPLY ]] || block "$tool: $REPLY"
+    fi
+    ;;
+esac
 
 exit 0

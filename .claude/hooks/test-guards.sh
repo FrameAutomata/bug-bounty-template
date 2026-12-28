@@ -934,6 +934,19 @@ cp "$hooks"/{scope-guard,traffic-guard,path-guard,non-target-hosts.txt} "$top/gu
 printf '%s\n%s\n' "$state" "$decisions" >"$top/guards/state-root"
 printf 'other\t%s\nacme\t%s\n' "$top/other" "$top/acme" >"$decisions/folders"
 hooks="$top/guards" fixture="$top/acme"
+# started <record> [exclusion...]: a Burp or browser that tools/browsers.py started with these
+export XDG_DATA_HOME="$top/data"
+records="$top/data/bug-bounty"
+mkdir -p "$records/acme"
+started() { jq -n '{denied:$ARGS.positional}' --args "${@:2}" >"$records/$1.json"; }
+all_started() {
+  local record
+  jq -n --arg f "$top/acme" '{project:$f,burp:3}' >"$records/acme/config.json"
+  for record in burp-8083 acme/started-firefox acme/started-chromium; do
+    started "$record" extra.acme.test no.acme.test 'app.acme.test /mine' 'www.acme.test /merchant'
+  done
+}
+all_started
 now=$(date +%s)
 rules='{"schema":1,"program":"acme","gate":{"open":true,"reasons":[]},"rate":2,"headers":[],
   "methods":{"ai-tools":"allowed","automated-scanning":"allowed","brute-force":"allowed"},
@@ -1188,6 +1201,63 @@ call 'requires a header' "$(shell "curl -s $on/")"
 rm "$fixture/program.md"
 settled
 
+# Burp and the browsers, which got their lists when they started
+click="$(tool mcp__firefox__click '{"uid":"1"}')" chromium="$(tool mcp__chromium__click '{"uid":"1"}')"
+send="$(tool mcp__burp__send_http1_request "$(request app.acme.test /)")"
+tab="$(tool mcp__burp__create_repeater_tab "$(request app.acme.test /)")"
+# ... what sends nothing by them, or only to the user's own machines
+unlisted=("$(shell "curl -s $on/")" "$(tool WebFetch "{\"url\":\"$on/\"}")"
+  "$(tool mcp__burp__get_proxy_http_history '{"count":5}')" "$(tool mcp__burp__url_encode '{"content":"x"}')"
+  "$(tool mcp__burp__send_http1_request "$(request git.lab.example /)")"
+  "$(tool mcp__chromium__navigate_page '{"url":"http://localhost:3000/"}')")
+for json in "$click" "$chromium" "$send" "$tab" "${unlisted[@]}"; do call allow "$json"; done
+started burp-8083 other.test
+for json in "$click" "$chromium" "$send" "$tab"; do
+  call 'Burp was started without the exclusion of no.acme.test' "$json"
+  call 'run `tools/browsers.py burp` and `tools/browsers.py start`' "$json"
+done
+for json in "${unlisted[@]}"; do call allow "$json"; done
+same "$(filter --started burp | cut -c1-61)" 'Burp was started without the exclusion of no.acme.test, so a ' 'the reason for browsers.py'
+started burp-8083 no.acme.test
+call allow "$send"
+with_paths
+for json in "$click" "$send"; do call 'without the exclusion of www.acme.test /merchant' "$json"; done
+# ... an address that is ruled out stays so after any restart
+call 'is denied in paths.txt' "$(tool mcp__burp__send_http1_request "$(request www.acme.test /merchant)")"
+sed -i s/deny/unclear/ "$home/paths.txt"
+call 'without the exclusion of www.acme.test /merchant' "$send"
+started burp-8083 no.acme.test 'www.acme.test /merchant'
+for json in "$click" "$chromium" "$send"; do call allow "$json"; done
+same "$(filter --list-paths)" $'unclear\twww.acme.test\t/merchant\tasset 3 allow\tapi.shop.test\t/v2\t ' 'the path rules for browsers.py'
+# ... a browser that is older than the rule, or that nobody started
+started acme/started-firefox no.acme.test
+call 'this browser was started without the exclusion of www.acme.test /merchant' "$click"
+call 'close it, then run `tools/browsers.py start`' "$click"
+for json in "$chromium" "$send"; do call allow "$json"; done
+started acme/started-chromium 'www.acme.test /merchant'
+call 'run `tools/browsers.py setup` and' "$chromium"
+call 'no record says which exclusions this browser' "$(tool mcp__firefox-b__take_snapshot '{}')"
+call 'no record says which exclusions this browser' "$(tool mcp__chromium-2__click '{}')"
+# ... an exclusion that the folder adds, and one that is gone
+all_started
+echo 'deny www.acme.test /x' >"$fixture/paths.txt"
+call 'without the exclusion of www.acme.test /x' "$click"
+settled
+echo '*.acme.test' >"$home/scope.txt"
+for json in "$click" "$send"; do call allow "$json"; done
+settled
+# ... records that are missing, damaged or for another folder
+for text in '' '{' '{}' '{"denied":null}' '{"denied":"no.acme.test"}'; do
+  printf '%s' "$text" >"$records/burp-8083.json"
+  for json in "$click" "$send"; do call 'no record says which exclusions Burp' "$json"; done
+done
+all_started
+jq -n --arg f "$top/other/acme" '{project:$f,burp:3}' >"$records/acme/config.json"
+for json in "$click" "$send"; do call 'no record says which exclusions Burp' "$json"; done
+rm "$records/acme/config.json"
+call 'no record says which exclusions Burp' "$click"
+all_started
+
 # files in the folder add to the rules, and cannot take away
 hostile() {
   rm -f "$fixture/scope.txt"
@@ -1262,6 +1332,10 @@ printf '5\n' >"$fixture/rate-limit.txt"
 for json in "$(shell "curl -s $on/")" "$(at 5)" "$(shell 'python3 findings/poc.py')" "$(tool mcp__firefox__click '{"uid":"1"}')"; do
   call allow "$json"
 done
+# ... and asks for no record of its browsers
+echo '!no.acme.test' >>"$fixture/scope.txt"
+for json in "$click" "$chromium" "$send"; do call allow "$json"; done
+same "$(filter --started burp)" ' ' 'a folder that was never imported needs no restart'
 # the list of imported folders decides which rules hold, so it has to be readable
 cp "$decisions/folders" "$top/folders"
 for text in 'acme' 'a/b\t/x' 'acme\trelative' '\t/x' 'acme\t/x\t/y'; do

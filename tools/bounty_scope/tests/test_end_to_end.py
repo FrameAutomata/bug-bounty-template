@@ -103,6 +103,20 @@ class Case(unittest.TestCase):
         copy_guards(self.guards, world.roots)
         self.user = User(*answers)
         program.bring_in(self.user.term, "acme", str(folder), world.roots)
+        self.browsers_started()
+
+    def browsers_started(self):
+        """The records of tools/browsers.py, as if Burp and two browsers had just started."""
+        world = self.world
+        denied = [e[1:] for e in world.lines("scope.txt") if e.startswith("!")]
+        denied += [e.partition(" ")[2] for e in world.lines("paths.txt")]
+        data = world.top / ".local/share/bug-bounty"
+        own = data / world.folder.name
+        own.mkdir(parents=True)
+        (own / "config.json").write_text(json.dumps({"project": str(world.folder), "burp": 0}))
+        for file in (data / "burp-8080.json", own / "started-firefox.json",
+                     own / "started-chromium.json"):
+            file.write_text(json.dumps({"denied": denied}))
 
     def run_in_folder(self, *command, given=None):
         return subprocess.run(

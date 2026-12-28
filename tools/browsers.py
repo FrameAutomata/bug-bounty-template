@@ -8,6 +8,10 @@ account A, all behind Burp, each one visible to Claude through its own MCP serve
   tools/browsers.py start --by-hand [a]     open one that it cannot (sign-ups)
   tools/browsers.py status
 
+Burp and the browsers get the program's exclusions when they start. In a folder that was
+imported with program-rules, Claude may not use them after a new one until they were
+restarted; `start` and `status` say so.
+
 Every program gets ports of its own, so several can be worked on at once:
 
   Burp proxy     8080 + N   N is the first number no other program uses
@@ -23,6 +27,7 @@ Profiles hold live sessions, so they are kept outside the project folder, under
 import argparse
 import base64
 import fcntl
+import functools
 import hashlib
 import json
 import os
@@ -32,6 +37,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -202,32 +208,145 @@ def ask_guard(*command):
     return guard.stdout
 
 
+def ask_scope_guard(*mode):
+    """In an imported folder its answers come from the program's rules, wherever they are."""
+    return ask_guard("bash", str(ROOT / ".claude/hooks/scope-guard"), *mode)
+
+
+# Both are asked once, so that Burp's lists and the record of them hold the same.
+@functools.cache
 def scope_entries():
     """The hosts and ranges in scope.txt, "!" before the excluded ones."""
-    return ask_guard("bash", str(ROOT / ".claude/hooks/scope-guard"), "--list").split()
+    return ask_scope_guard("--list").split()
+
+
+@functools.cache
+def path_rules():
+    """(verb, host, path) for each rule about a path: `allow` limits a host to it, `deny`
+    and `unclear` take it away."""
+    return [tuple(line.split("\t")[:3]) for line in ask_scope_guard("--list-paths").splitlines()]
+
+
+def denied():
+    """What Burp and the browsers have to drop, as scope-guard compares it with the records."""
+    return ([entry[1:] for entry in scope_entries() if entry.startswith("!")]
+            + [f"{host} {path}" for verb, host, path in path_rules() if verb != "allow"])
+
+
+def outdated(server):
+    """Why scope-guard blocks the tools of `server`, a Burp or browser that runs, or ""."""
+    return ask_scope_guard("--started", server).strip()
+
+
+def warn_if_outdated(server):
+    if reason := outdated(server):
+        print(f"  {reason}")
+
+
+# --- What Burp drops ---
+# These become Java's regular expressions, for the path and query of a request. path-guard
+# refuses a path when any server could read it as a denied one, and they catch the same
+# spellings where a click or a redirect leads to one. Not caught, though path-guard refuses
+# them: an escape whose own digits are escaped (%25%36d), one character that stands for
+# several letters, and most paths that path-guard cannot read at all (%c0%af, %00).
+
+ENCODED = "%(?:25)*"  # a % sign, itself encoded any number of times
+
+
+def utf8(char):
+    return ENCODED.join(f"{byte:02x}" for byte in char.encode())
+
+
+def encoded(chars):
+    """Any of `chars` as %XX or %uXXXX."""
+    return f"(?:{ENCODED}(?:{'|'.join(f'{utf8(c)}|u{ord(c):04x}' for c in chars)}))"
+
+
+# With the characters that path-guard or Unicode takes for a slash or a dot
+HIDDEN_SLASH = r"(?:\\|" + encoded("/\\\u2215\u2044\u29f8\u2216\u29f5\uff0f\uff3c\ufe68") + ")"
+SLASH = f"(?:/|{HIDDEN_SLASH})"
+DOTS = ".\u2024\ufe52\uff0e"
+DOT, TWO_DOTS = r"(?:\.|" + encoded(DOTS) + ")", encoded("\u2025")
+# At the end of a name a server may drop these.
+BLANKS = r"(?:\.|" + encoded(DOTS + "\u2025 ") + ")*+"
+SEMICOLON = f"(?:;|{encoded(';')})"
+# Slashes, with what may stand before one and be dropped: blanks, or `;x=1`. The groups give
+# nothing back, or a long path could keep Burp busy for minutes.
+GAP = f"(?>{BLANKS}(?:{SEMICOLON}[^/?]*?)?{SLASH})++"
+# Where these lead depends on the server: `..`, and an encoded slash after a `;`. A host
+# with denied paths loses them all.
+UNSURE = (f"(?i)^[^?]*(?:{SLASH}(?![.]{{3}}){encoded(' ')}*(?:{DOT}{{2}}|{TWO_DOTS}){BLANKS}"
+          f"(?:{SEMICOLON}[^/?]*)?(?:{SLASH}.*|[?].*)?|{SEMICOLON}[^/?;]*{HIDDEN_SLASH}.*)$")
+LOOKALIKE = f"[c-f][0-9a-f](?:{ENCODED}[89ab][0-9a-f]){{1,3}}"  # any letter beyond ASCII
+
+
+def letter(char):
+    """`char` in either case, encoded, or as a character that Unicode folds to it."""
+    forms = [*sorted({utf8(char), utf8(char.upper())}), "u[0-9a-f]{4}"]
+    forms += [LOOKALIKE] if char.isascii() else []
+    return f"(?:{re.escape(char)}|{ENCODED}(?:{'|'.join(forms)}))"
+
+
+def denied_path(path):
+    """A pattern for `path`, as path-guard lists it, and for all below it."""
+    first, *rest = ("".join(GAP if char == "/" else letter(char) for char in part)
+                    for part in urllib.parse.unquote(path).split("*"))
+    middle = "".join(f"(?>[^?]*?{part})" for part in rest[:-1])
+    end = f"[^?]*{rest[-1]}" if rest else ""
+    return f"(?i)^{first}{middle}{end}(?:[^a-z0-9_-].*)?$"
+
+
+def allowed_path(path):
+    """A pattern for `path` and all below it. The page / passes too: Burp seems to judge a
+    connection by it, and does not decrypt one that is out of scope."""
+    path, below = re.escape(path[1:]).replace(r"\*", "[^/?]*"), r"(?:[/?].*)?"
+    return f"^/(?:{path}{'.*' if path.endswith('/') else below})?$"
+
+
+def host_pattern(entry, star=".*"):
+    """`entry` of scope.txt for Burp. `star` is what a `*` inside stands for."""
+    if entry == "*":
+        return ".*"
+    if "/" in entry:  # Burp takes an address range as it is
+        return entry
+    if entry.startswith("*.") and "*" not in entry[2:]:
+        star = ".*"
+    return "^" + star.join(map(re.escape, entry.split("*"))) + r"\.?$"
+
+
+def twin_pattern(host):
+    """The host of a path rule, with or without www, as path-guard matches it."""
+    name = host.removeprefix("www.")
+    if name.startswith("*."):
+        return r"^(?:.*\.)?" + host_pattern(name[2:])[1:]
+    return r"^(?:www\.)?" + host_pattern(name)[1:]
+
+
+def burp_rules(host, *files):
+    return [{"enabled": True, "protocol": protocol, "host": host, "file": file}
+            for file in files for protocol in ("http", "https")]
 
 
 def burp_scope():
-    """scope.txt as Burp's include and exclude lists."""
-    include, exclude = [], []
-    for entry in scope_entries():
-        rules = exclude if entry.startswith("!") else include
-        host = entry.removeprefix("!")
-        if host == "*":
-            host = ".*"
-        elif "/" in host:  # Burp takes an address range as it is
-            pass
-        elif host.startswith("*.") and "*" not in host[2:]:
-            host = r"^.*\." + re.escape(host[2:]) + "$"
+    """The program's rules as Burp's include and exclude lists."""
+    include, exclude, limits, bans = [], [], {}, {}
+    for verb, host, path in path_rules():
+        if verb == "allow":
+            limits.setdefault(host, []).append(allowed_path(path))
         else:
-            # A `*` inside is, as scope-guard matches it, part of one label, and of
-            # any depth when excluded.
-            star = ".*" if rules is exclude else "[^.]*"
-            host = "^" + star.join(map(re.escape, host.split("*"))) + "$"
-        rules += [{"enabled": True, "protocol": p, "host": host, "file": "^/.*"}
-                  for p in ("http", "https")]
+            bans.setdefault(twin_pattern(host), []).append(denied_path(path))
+    for entry in dict.fromkeys(scope_entries()):
+        if entry.startswith("!"):
+            exclude += burp_rules(host_pattern(entry[1:]), ".*")
+        else:
+            # As scope-guard matches it, a `*` inside is part of one label.
+            include += burp_rules(host_pattern(entry, "[^.]*"), *limits.get(entry, ["^/.*"]))
     if not include:
         die("scope.txt has no in-scope hosts yet; fill it in first")
+    for host, patterns in bans.items():
+        # No path can be seen on a host that is out of scope, since Burp does not decrypt it.
+        include += burp_rules(host, "^/$")
+        exclude += burp_rules(host, UNSURE, *patterns)
     return include, exclude
 
 
@@ -250,9 +369,14 @@ def header_rules(headers):
 
 
 def burp_record(proxy):
-    """Who last started the Burp on `proxy` and with which headers. Beside the
-    program folders, since programs can share a Burp."""
+    """Who last started the Burp on `proxy`, and with which headers and exclusions.
+    Beside the program folders, since programs can share a Burp."""
     return BASE / f"burp-{proxy}.json"
+
+
+def browser_record(server):
+    """With which exclusions a browser was last started. scope-guard reads both records."""
+    return DATA / f"started-{server}.json"
 
 
 def loaded_headers(proxy):
@@ -265,18 +389,26 @@ def loaded_headers(proxy):
 
 
 def blocked_patterns():
-    """The excluded hosts as URL patterns, which cannot express an address range."""
+    """The excluded hosts and paths as URL patterns, which cannot express an address
+    range. Of a path they know the plain spelling alone: Burp drops the others."""
     hosts = [e[1:] for e in scope_entries() if e.startswith("!") and "/" not in e]
     # `host.` is the same host, but not to a pattern. A bare colon in an IPv6 address
     # would start a named group.
     names = [h + "{.}?" for h in hosts if ":" not in h]
     addresses = [f"[{h}]".replace(":", r"\:") for h in hosts if ":" in h]
-    return [f"*://{h}:*/*" for h in names + addresses]
+    patterns = [f"*://{h}:*/*" for h in names + addresses]
+    for verb, host, path in path_rules():
+        if verb != "allow":
+            host = host.removeprefix("www.")
+            host = "{*.}?" + host[2:] if host.startswith("*.") else "{www.}?" + host
+            path = re.sub(r"[:(){}+\\]", r"\\\g<0>", path)
+            patterns += [f"*://{host}{{.}}?:*{path}{end}" for end in ("{/*}?", ".*")]
+    return patterns
 
 
 def write_burp_file(proxy, scope, shared, headers):
     """`shared`: another program uses this Burp too, so it must not hide what is
-    outside this program's scope."""
+    outside this program's scope. What this program excludes is dropped all the same."""
     include, exclude = scope
     # Only in scope: a header that names the user is not for third parties.
     added = {"match_replace_rules": header_rules(headers),
@@ -298,6 +430,10 @@ def write_burp_file(proxy, scope, shared, headers):
         },
         "target": {"scope": {"advanced_mode": True, "include": include,
                              "exclude": exclude}},
+        # Everything else passes: with an empty include list Burp would drop it all.
+        "project_options": {"connections": {"out_of_scope_requests": {
+            "advanced_mode": True, "drop_all_out_of_scope": True, "scope_option": "custom",
+            "include": burp_rules(".*", ".*"), "exclude": exclude}}},
     }, indent=2) + "\n")
 
 
@@ -446,6 +582,7 @@ def setup(args):
                   "--browser-url", f"http://127.0.0.1:{chromium}", *CHROMIUM_MCP_FLAGS,
                   *(f"--blocked-url-pattern={p}" for p in blocked_patterns())],
                  env={"CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS": "1"})
+        CONFIG.write_text(json.dumps(config | {"blocked": denied()}, indent=2) + "\n")
     else:
         unregister("chromium")
 
@@ -476,8 +613,8 @@ def burp(_args):
     shutil.which("burpsuite") or die("burpsuite is not on PATH; run this inside `nix develop`")
     headers = required_headers()
     write_burp_file(proxy, burp_scope(), proxy in others()[0], headers)
-    burp_record(proxy).write_text(
-        json.dumps({"project": str(ROOT), "headers": headers}) + "\n")
+    burp_record(proxy).write_text(json.dumps(
+        {"project": str(ROOT), "headers": headers, "denied": denied()}) + "\n")
     launch(["burpsuite", f"--config-file={BURP_FILE}"])
     for header in headers:
         print(f"Burp adds `{header}` to requests for in-scope hosts.")
@@ -556,28 +693,42 @@ def start(args):
     if required_headers() != loaded_headers(proxy):
         die("Burp was not started with the header program.md requires now; close it, "
             "then run `tools/browsers.py burp`")
+    if reason := outdated("burp"):
+        die(reason)
     for name in names:
-        port = ports[name]
+        port, server = ports[name], server_name(name)
         now = state(name, port)
         if now != "closed":
             print(f"{name}: already {now}; close the window to change that")
+            warn_if_outdated(server)
             continue
         if not args.by_hand and listening(port):
             die(f"{name}: another program uses port {port}, and Claude would "
                 "control that one instead; close it first")
+        # The list for Chromium went into its MCP server, at the last setup.
+        given = config.get("blocked", []) if name == "chromium" else denied()
+        browser_record(server).write_text(json.dumps({"denied": given}) + "\n")
+        if reason := outdated(server):
+            die(f"{name} stays closed: {reason}")
         command = chromium_command if name == "chromium" else firefox_command
         launch(command(config, name, port, args.by_hand))
         print(f"{name}: opened" + (" by hand" if args.by_hand else
-                                   f" for Claude as `{server_name(name)}`"))
+                                   f" for Claude as `{server}`"))
 
 
 def status(_args):
     config = load_config()
-    for what, port in zip(("Burp proxy", "Burp MCP"), burp_ports(config["burp"])):
+    proxy, burp_mcp = burp_ports(config["burp"])
+    for what, port in (("Burp proxy", proxy), ("Burp MCP", burp_mcp)):
         print(f"{what:11} port {port:<6} {'up' if listening(port) else 'DOWN'}")
+    if listening(proxy):
+        warn_if_outdated("burp")
     for name, port in browsers(config).items():
         what = "Chromium" if name == "chromium" else f"account {name.upper()}"
-        print(f"{what:11} port {port:<6} {state(name, port)} ({server_name(name)})")
+        now, server = state(name, port), server_name(name)
+        print(f"{what:11} port {port:<6} {now} ({server})")
+        if now != "closed":
+            warn_if_outdated(server)
 
 
 def main():
