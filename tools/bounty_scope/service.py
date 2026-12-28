@@ -10,6 +10,7 @@ Output holds counts, codes and times, never text of the program: an agent reads 
 """
 
 import argparse
+import contextlib
 import json
 import re
 import shutil
@@ -22,7 +23,8 @@ if not __package__:  # run as a file; -I leaves its folder out of the path
     sys.path.append(str(Path(__file__).resolve().parent.parent))
 
 from bounty_scope import assets, fetch, reader, rules, state  # noqa: E402
-from bounty_scope.state import Refused, Roots, name, shown  # noqa: E402
+from bounty_scope.state import Refused, Roots, name, place, shown  # noqa: E402
+from bounty_scope.text import LONGEST  # noqa: E402
 
 SNAPSHOT = re.compile(r"[0-9]{8}T[0-9]{6}Z")
 PARTS = ("program", "structured_scopes", "scope_exclusions", "weaknesses", "updates",
@@ -81,9 +83,9 @@ def load(folder):
 
 
 def texts_of(snapshot):
-    """The program's texts, and the hash of what the reader gets to see of them."""
+    """The program's texts, and the hash that a reading of them is filed under."""
     texts = rules.sources(snapshot)
-    return texts, state.digest([{"id": s["id"], "lines": s["lines"]} for s in texts])
+    return texts, reader.seal(texts)
 
 
 def read_output(home, text_sha, texts):
@@ -112,8 +114,8 @@ def evaluate(handle, roots):
     if read is None:
         # Rows made without the reader say too much and too little. The gate is closed, and
         # the earlier rows stay, so that the next ones are compared with something real.
-        earlier = previous or {"rows": [], "rate": None, "headers": []}
-        built = {**built, **{k: earlier[k] for k in ("rows", "rate", "headers")}}
+        earlier = previous or {"rows": [], "rates": []}
+        built = {**built, **{k: earlier[k] for k in ("rows", "rates")}, "unread": True}
     generated = assets.generate(snapshot["structured_scopes"])
     active, pending = state.merge(generated, built, previous,
                                   state.read_decisions(roots.decisions, handle))
@@ -149,11 +151,14 @@ def rules_md(handle, view):
     lines.append("\n| Rule | Verdict | Line | Source |\n|---|---|---|---|\n")
     for row in active["rows"]:
         verdict = row["verdict"].replace("_", " ") + (
-            ", no longer in the text" if row.get("gone") else "")
+            "" if "gone" not in row else ", which the last reading left out" if row["still"]
+            else ", no longer in the text")
         start = f"| {md(row['id'])} | {verdict} |"
         for e in row["evidence"]:
             words = f'"{md(e["quote"])}"' if e["quote"] else "none"
-            lines.append(f"{start} {words} | {md(e['source'])} {md(e['line'])}, {md(e['by'])} |\n")
+            words += ", which goes on at the source" if len(e["quote"]) >= LONGEST else ""
+            source = f"[{md(place(e))}]({name(e['link'])})" if e["link"] else md(place(e))
+            lines.append(f"{start} {words} | {source}, {md(e['by'])} |\n")
             start = "| | |"
         if not row["evidence"]:
             lines.append(f"{start} none | {md(row['basis'])} |\n")
@@ -171,15 +176,17 @@ def pending_md(handle, view):
     pending = view["pending"]
     lines = [f"# Waiting for you: {handle}\n\n{DATA}"]
     for item in pending["items"]:
-        if item["ask"] == "pick":
+        if "takes" in item:
+            lines.append(f"- A line takes away {md(', '.join(item['takes']))}\n")
+        elif item["ask"] == "pick":
             continue
-        lines.append(f"- {md(item['key'])}: {md(item.get('was') or 'new')} -> "
-                     f"{md(item.get('now') or item['yes'])}\n")
-        lines += [f'  - "{md(e["quote"])}" ({md(e["source"])} {e["line"]})\n'
-                  for e in item.get("quotes", [])]
+        else:
+            lines.append(f"- {md(item['key'])}: {md(item.get('was') or 'new')} -> "
+                         f"{md(item.get('now') or item['yes'])}\n")
+        lines += [f'  - "{md(e["quote"])}" ({md(place(e))})\n' for e in item.get("quotes", [])]
     lines += [f"- Notice, {md(n.get('code'))}: \"{md(n.get('quote'))}\" ({md(n.get('source'))}"
               f" {md(n.get('line'))})\n" for n in pending["notices"]]
-    more = [md(i["key"]) for i in pending["items"] if i["ask"] == "pick"]
+    more = [md(i["key"]) for i in pending["items"] if i["ask"] == "pick" and "takes" not in i]
     lines.append(f"\n{len(more)} rows stay as they are, unless you change them with pick:"
                  f" {', '.join(more) or 'none'}\n\nTo decide: `{state.DECIDE} approve {handle}`\n")
     return "".join(lines)
@@ -208,17 +215,22 @@ def fetch_stage(handle, roots, token_file, *, get=None):
         set_status(home, now, "syncing")
         state.write(home / UNFINISHED, "")
         try:
+            core = None
             # take() uses the old core page only if it is whole and under a day old.
-            old = [load(folder)["core"] for folder in snapshots(home)[-1:]]
-            fetch.take(handle, home / "snapshots", now=now, core=old[0] if old else None,
-                       get=get or fetch.network(token_file))
+            with contextlib.suppress(OSError, ValueError, IndexError):
+                core = json.loads((snapshots(home)[-1] / "core.json").read_text(encoding="utf-8"))
+            taken = fetch.take(handle, home / "snapshots", now=now, core=core,
+                               get=get or fetch.network(token_file), log=home / "requests.jsonl")
         except Exception as error:
             set_status(home, now, "fetch-failed")
             why = error if isinstance(error, fetch.FetchFailed) else type(error).__name__
             raise Refused(f"fetch-failed: {name(why)}") from None
-        (home / UNFINISHED).unlink()
-        for folder in snapshots(home)[:-KEPT]:
+        found = snapshots(home)
+        at = found.index(taken) + 1
+        # Those after it are from a clock that ran ahead, and would stay the newest.
+        for folder in (*found[at:], *found[:at][:-KEPT]):
             shutil.rmtree(folder)
+        (home / UNFINISHED).unlink()
 
 
 def read_stage(handle, roots, command):
@@ -280,7 +292,7 @@ def summary(handle, roots, view, now):
     """Counts, codes and times only."""
     active, home = view["active"], roots.home(handle)
     stopped = state.freshness(text_of(home / "status"), now)
-    asked = [item["key"].split(" ")[0] for item in view["pending"]["items"]]
+    asked = [i["key"].split(" ")[0] for i in view["pending"]["items"] if i["ask"] != "pick"]
     counts = " ".join(f"{k}={n}" for k, n in view["generated"]["counts"].items())
     return "\n".join((
         f"{handle}: {stopped or 'ok'}, data of {state.stamp(view['fetched_at'])}",

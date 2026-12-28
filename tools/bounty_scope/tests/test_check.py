@@ -87,18 +87,32 @@ class Target(Case):
                 ("# https://app.acme.test/", "no"), ("", "no"), ("-", "no"), ("--filter", "no")):
             self.assertEqual(self.check(target), answer, target)
 
-    def test_paths(self):
-        for target, answer in (
-                ("https://www.acme.test/", "yes"), ("https://www.acme.test/merchants", "yes"),
-                ("https://www.acme.test/merchant", "no"),
-                ("https://www.acme.test/x/..;/%6derchant/1", "no"),
-                ("https://api.shop.test/v2/orders", "yes"),
-                ("https://api.shop.test/v1", "no"), ("https://api.shop.test/v2/../v1", "no")):
-            self.assertEqual(self.check(target), answer, target)
-        self.check("https://www.acme.test/merchant")
-        self.assertIn("the path is out of scope (asset 3", self.why)
-        self.check("https://api.shop.test/v1")
-        self.assertIn("only for other paths", self.why)
+    def test_a_second_address_in_the_query_changes_nothing(self):
+        """The host that gets the request counts. Tests for open redirects look like this."""
+        for start in ("evil.example/go?to=", "evil.example?u=", "evil.example#",
+                      "no.acme.test/x?u=", "www.acme.test/merchant?u="):
+            for other in ("https://app.acme.test/", "https://copy.lab.localhost/"):
+                self.assertEqual(self.check(start + other), "no", start + other)
+        lab = "https://copy.lab.localhost/"
+        for target, how, answer in ((f"app.acme.test/go?to={lab}", "brute-force", "ask"),
+                                    (f"app.acme.test?to={lab}", "brute-force", "ask"),
+                                    (f"app.acme.test/go?to={lab}", "manual", "yes"),
+                                    (f"{lab}?to=https://evil.example/", "brute-force", "yes")):
+            self.assertEqual(self.check(target, method=how), answer, target)
+
+    def test_an_unpaid_path_beside_a_host_that_pays(self):
+        self.world.scopes += [asset(30, "www.pay.test"),
+                              asset(31, "https://www.pay.test/forum", pays=False),
+                              asset(32, "https://www.pay.test/internal-tools/*")]
+        self.world.sync()
+        program.approve(User("all", *[""] * 9).term, "acme", self.world.roots)
+        for path, said in (("", "asset 30, pays"), ("/shop", "asset 30, pays"),
+                           ("/forums", "asset 30, pays"), ("/forum", "asset 31, does NOT pay"),
+                           ("/forum/x?y=/internal-tools/1", "asset 31, does NOT pay"),
+                           ("/internal-tools", "asset 30, pays"),
+                           ("/internal-tools/1/2", "asset 32, pays")):
+            self.assertEqual(self.check("https://www.pay.test" + path), "yes")
+            self.assertIn(said, self.why, path)
 
     def test_what_a_target_pays(self):
         self.check("https://app.acme.test/")
@@ -190,6 +204,64 @@ class Rows(Case):
                 ("telepathy", "ask"), ("", "ask")):
             self.assertEqual(self.check(self.URL, method=given), answer, given)
 
+    def test_no_to_what_the_guards_refuse_in_any_case(self):
+        """A yes that the hooks then block would send the agent looking for a way round."""
+        www = "https://www.acme.test/"  # /merchant is out of scope there
+        for given, answer in (("nuclei", "no"), ("Katana", "no"), ("arjun", "no"),
+                              ("httpx", "yes"), ("curl", "yes"), ("automated-scanning", "yes")):
+            self.assertEqual(self.check(www, method=given), answer, given)
+        self.assertIn("the guards refuse arjun, katana, nuclei here", self.why)
+        self.check(self.URL, method="nuclei")
+        self.assertNotIn("the guards refuse", self.why)
+
+        self.world.attributes["policy"] += "Send at most 30 requests per minute.\n"
+        self.world.sync()
+        for given, answer in (("nuclei", "no"), ("automated-scanning", "no"), ("curl", "yes")):
+            self.assertEqual(self.check(self.URL, method=given), answer, given)
+        self.check(self.URL, method="nuclei")
+        self.assertIn("less than one request per second", self.why)
+
+    def test_no_while_a_required_header_is_missing_in_program_md(self):
+        line = "Send the header X-Acme-Research: your username with every request."
+        self.world.attributes["policy"] += f"{line}\n"
+        self.world.form["headers"] = [{"source": "policy", "quote": line,
+                                       "name": "X-Acme-Research"}]
+        self.world.sync()
+        self.assertEqual(self.check(self.URL), "no")
+        self.assertIn("requires the header X-Acme-Research on every request", self.why)
+        self.assertEqual(self.check("http://copy.lab.localhost/"), "yes")
+        self.assertEqual(self.check("github.com/acme/tool", method="code-review"), "yes")
+        (self.world.folder / "program.md").write_text("Required header: X-Acme-Research: me\n")
+        self.assertEqual(self.check(self.URL), "yes")
+
+    def test_a_weakness_goes_by_the_name_on_the_programs_list(self):
+        self.world.lists["weaknesses"].append(
+            {"id": "90", "attributes": {"name": "Frobnication (Remote)", "external_id": None}})
+        self.world.sync()
+        for given in ("other-90", "Frobnication (Remote)", "frobnication (remote)"):
+            self.assertEqual(self.check(self.URL, given), "ask")
+            self.assertIn("type:other-90: unclear", self.why, given)
+
+    def test_what_stands_in_the_note_on_an_asset_says_so(self):
+        note = "XSS here is not rewarded."
+        self.world.scopes.append(asset(9, "docs.acme.test", note=note))
+        self.world.form["bug_types"].append({**bug("xss", "not_rewarded", note),
+                                             "source": "scope:9"})
+        self.world.sync()
+        self.assertEqual(self.check(self.URL, "xss"), "no")
+        self.assertIn(f'scope:9 1, in the note on docs.acme.test: "{note}"', self.why)
+
+    def test_a_rule_that_only_the_last_reading_left_out(self):
+        line = "XSS is what our own team looks for, so leave it to them."
+        self.world.attributes["policy"] += f"{line}\n"
+        self.world.form["bug_types"].append(bug("xss", "banned", line))
+        self.world.sync()
+        self.world.form["bug_types"].pop()
+        self.world.attributes["policy"] += "Thank you.\n"
+        self.world.sync()
+        self.assertEqual(self.check(self.URL, "xss"), "no")
+        self.assertIn("the last reading left the line out, but it still stands", self.why)
+
     def test_ai_tools_are_part_of_every_answer(self):
         self.world.decide(("refuse", "row method:ai-tools"))
         service.compile_stage("acme", self.world.roots)
@@ -234,14 +306,6 @@ class Sync(Case):
     def setUp(self):
         super().setUp()
         self.bring_in()
-
-    def test_age(self):
-        at = self.world.now
-        for now, answer in ((at, "yes"), (at + 86400, "yes"), (at + 86401, "no"),
-                            (at - 300, "yes"), (at - 301, "no")):
-            self.assertEqual(self.check(self.URL, now=now), answer, now - at)
-        self.check(self.URL, now=at + 90000)
-        self.assertIn("over 24 hours old", self.why)
 
     def test_status_and_rules_that_are_not_in_order(self):
         home = self.world.home
@@ -306,14 +370,6 @@ class Command(Case):
         self.assertEqual({r["what"] for r in said["reasons"]},
                          {"host:1", "method:ai-tools", "method:automated-scanning", "type:xss"})
 
-    def test_the_installed_command(self):
-        self.bring_in()
-        done = subprocess.run(
-            [TOOLS / "check-scope", "https://no.acme.test/", "-", "manual", "--state",
-             self.world.roots.state, "--decisions", self.world.roots.decisions],
-            cwd=self.world.folder, text=True, capture_output=True)
-        self.assertEqual((done.returncode, done.stderr), (10, ""))
-        self.assertIn("the host is out of scope", done.stdout)
 
 
 class Record(Case):

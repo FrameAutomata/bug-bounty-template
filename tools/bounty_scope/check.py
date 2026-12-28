@@ -19,20 +19,15 @@ import time
 from pathlib import Path
 
 from bounty_scope import assets, rules, service, state
-from bounty_scope.state import Refused, Roots, name, shown
+from bounty_scope.state import Refused, Roots, name, place, shown
+from bounty_scope.text import normalise
 
 EXIT = {"yes": 0, "no": 10, "ask": 11}
 HERE = Path(__file__).resolve().parent
 HEADING = "## Scope check"
-STOPPED = {
-    "stale": "HackerOne's data is over 24 hours old. Run sync-program.",
-    "future": "the last sync lies in the future. Check the clock, then run sync-program.",
-    "unreadable": "the sync status is missing or damaged. Run sync-program.",
-    "syncing": "a sync is running, or one died. Wait, then run sync-program.",
-    "fetch-failed": "the last fetch from HackerOne failed. Run sync-program.",
-    "unread-text": "the program's text changed and nobody has read it yet. Run sync-program.",
-    "reader-failed": "the program's text could not be read. Run sync-program.",
-}
+SCANNING = {"automated-scanning", "brute-force"}
+# These choose their own paths, so path-guard refuses them on a host that has rules for paths.
+SELF_DRIVEN = {"nuclei", "katana", "arjun"}
 
 
 def reason(effect, what, text, evidence=()):
@@ -43,21 +38,30 @@ def reason(effect, what, text, evidence=()):
 
 def guard(script, args, given, folder):
     """Output of one of the guards that also run as hooks, or None when it refused."""
-    place = Path(os.environ.get("BOUNTY_GUARDS") or HERE.parent.parent / ".claude/hooks")
+    hooks = Path(os.environ.get("BOUNTY_GUARDS") or HERE.parent.parent / ".claude/hooks")
     run = ["bash"] if script == "scope-guard" else [sys.executable, "-I"]
     try:
         done = subprocess.run(
-            [*run, place / script, *args], input=given, text=True, capture_output=True, timeout=90,
+            [*run, hooks / script, *args], input=given, text=True, capture_output=True, timeout=90,
             env={"PATH": os.environ.get("PATH", os.defpath), "CLAUDE_PROJECT_DIR": str(folder)})
     except (OSError, subprocess.TimeoutExpired, UnicodeError):
         return None
     return done.stdout if done.returncode == 0 else None
 
 
-def host_in(url):
-    """The host as a guard would read it, for explanations and never for a yes."""
-    host = re.split(r"[/?#\\]", url.lower().split("://", 1)[-1])[0].rsplit("@", 1)[-1]
-    return re.sub(r":[0-9]*$", "", host).removesuffix(".")
+def path_guard(folder, home, *args):
+    extra = folder / "paths.txt"
+    paths = [home / "paths.txt", *([extra] if extra.is_file() else [])]
+    given = ["--scope", home / "scope.txt", *(a for p in paths for a in ("--paths", p)), *args]
+    return guard("path-guard", given, "", folder) or ""
+
+
+def address(url):
+    """(host, path) as a guard would read them, for explanations and never for a yes."""
+    # The query may hold another address, so only a scheme at the start is one.
+    rest = re.split(r"[?#]", re.sub(r"\A[^/?#\\]*://", "", url))[0]
+    host, _, path = rest.replace("\\", "/").partition("/")
+    return re.sub(r":[0-9]*$", "", host.lower().rsplit("@", 1)[-1]).removesuffix("."), path
 
 
 def check_url(url, active, handle, folder, roots):
@@ -66,13 +70,14 @@ def check_url(url, active, handle, folder, roots):
     kept = guard("scope-guard", ["--filter"], url + "\n", folder)
     if kept is None:
         return reason("no", "target", "the scope guard refused to answer, so nothing is in scope.")
-    host = host_in(url)
-    near = [h for h in active["hosts"] if assets.covers(assets.host_of(h["entry"]), host)]
+    host, path = address(url)
+    near = [h for h in active["hosts"] if assets.holds(h["entry"], host, path)]
     if kept.splitlines() == [url]:
         # The longest entry is the most specific one, and that decides whether it pays.
         h = max(near, key=lambda h: len(h["entry"]), default=None)
         if not h:
-            return reason("yes", "host", "in scope by the folder's own list.")
+            return reason("yes", "host", "in scope. The address does not show under which entry,"
+                          " so check whether it pays.")
         if h["type"] == "OWN":
             return reason("yes", f"host:{name(h['entry'])}", "your own machine.")
         pays = "pays" if h["pays"] is True else "does NOT pay"
@@ -92,10 +97,7 @@ def check_url(url, active, handle, folder, roots):
 
 def check_path(url, folder, home):
     """Why an in-scope host was refused: a path rule, or a limit to other paths."""
-    extra = folder / "paths.txt"
-    paths = [home / "paths.txt", *([extra] if extra.is_file() else [])]
-    args = ["--scope", home / "scope.txt", *(a for p in paths for a in ("--paths", p))]
-    said = guard("path-guard", [*args, f"--check={url}"], "", folder) or ""
+    said = path_guard(folder, home, f"--check={url}")
     verdict, _, _, comment = (said.split("\n")[0].split("\t") + [""] * 4)[:4]
     where = f" ({name(comment)})" if comment else ""
     if verdict == "unclear":
@@ -103,6 +105,13 @@ def check_path(url, folder, home):
     if verdict == "outside":
         return reason("no", "path", "the host is in scope only for other paths.")
     return reason("no", "path", f"the path is out of scope{where}.")
+
+
+def has_path_rules(host, folder, home):
+    """As path-guard sees it: a host and its www twin share their rules."""
+    twin = host.removeprefix("www.") if host.startswith("www.") else f"www.{host}"
+    ruled = [line.split("\t")[1] for line in path_guard(folder, home, "--list").splitlines()]
+    return any(assets.covers(entry, h, True) for entry in ruled for h in (host, twin))
 
 
 def not_listed(kind, matches, handle, roots):
@@ -151,7 +160,9 @@ def by_row(row, what):
     if row is None:
         return reason("ask", what, "there is no rule about it.")
     verdict, gone = row["verdict"], " (the line is gone, but nobody dropped the rule)"
-    gone = gone if row.get("gone") else ""
+    if row.get("still"):
+        gone = " (the last reading left the line out, but it still stands)"
+    gone = gone if "gone" in row else ""
     if verdict == "not_rewarded" and row["kind"] == "type":
         if row.get("unless"):
             return reason("ask", what, f'not rewarded, except: "{shown(row["unless"])}"{gone}',
@@ -172,6 +183,9 @@ def unknown(what, given, known):
 def check_type(given, rows, vocab):
     known = {i.removeprefix("type:") for i in rows if i.startswith("type:")}
     found = given.lower() if given.lower() in known else rules.Words(vocab).type_of(given)
+    # A type without a name of ours goes by the one that HackerOne's list has.
+    found = found or next((id.removeprefix("type:") for id, row in rows.items() if given.strip()
+                           and normalise(state.weakness(row)) == normalise(given)), None)
     if not found:
         return [unknown("type", given, sorted(known | set(vocab["types"])))]
     answers = [by_row(rows.get(f"type:{found}"), f"type:{found}")]
@@ -195,8 +209,10 @@ def check(target, bug_type, method, handle, folder, roots, now):
     home = roots.home(handle)
     stopped = state.freshness(service.text_of(home / "status"), now)
     active = None if stopped else service.stored(home / "rules.json", handle)
+    # The guard's own words for what stops testing.
+    stop = json.loads(guard("scope-guard", ["--program"], "", folder) or '{"stop": ""}')["stop"]
     if not active or active["read_sha"] != active["text_sha"] or not active["text_sha"]:
-        text = STOPPED.get(stopped, "the rules are missing or not up to date. Run sync-program.")
+        text = stop or "the rules are missing or not up to date. Run sync-program."
         return answer([reason("no", "sync", text)], target, bug_type, method, active, now)
 
     vocab, rows = rules.load_vocab(), {r["id"]: r for r in active["rows"]}
@@ -205,7 +221,17 @@ def check(target, bug_type, method, handle, folder, roots, now):
         found = [check_repo(target, active, handle, roots)]
     else:
         found = [check_url(target, active, handle, folder, roots)]
-    own = any(assets.covers(entry, host_in(target)) for entry in active["own"])
+    host = address(target)[0]
+    own = any(assets.covers(entry, host) for entry in active["own"])
+    if stop and active["gate"]["open"] and not own and "code-review" not in methods:
+        found.append(reason("no", "guard", stop))  # such as a required header that is missing
+    if active["rate"] == 0 and SCANNING & set(methods):
+        found.append(reason("no", "rate", "the program allows less than one request per second,"
+                            " so no scanners and no loops."))
+    if SCANNING & set(methods) and has_path_rules(host, folder, home):
+        named = method.lower() in SELF_DRIVEN
+        found.append(reason("no" if named else "yes", "path rules", "this host has rules for"
+                            f" paths, so the guards refuse {', '.join(sorted(SELF_DRIVEN))} here."))
     for code in active["closed"]:
         found.append(reason("ask" if code == "gateway" else "no", code,
                             state.REASONS.get(code, "the program is closed.")))
@@ -234,7 +260,7 @@ def explain(said):
     for r in said["reasons"]:
         yield f"  {r['effect']:4} {name(r['what'])}: {shown(r['text'])}"
         for e in r["evidence"]:
-            yield (f'         {name(e["source"])} {name(e["line"])}: "{shown(e["quote"])}"'
+            yield (f'         {place(e)}: "{shown(e["quote"])}"'
                    f"  {name(e['link'])}")
     if said["limits"]:
         rate, headers = said["limits"]["rate"], ", ".join(said["limits"]["headers"])

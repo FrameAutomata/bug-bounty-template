@@ -423,6 +423,13 @@ for tool in "${unproxied[@]}"; do
   fetch allow "$tool" https://github.com/x/y
 done
 fetch allow mcp__firefox__navigate_page https://a.prog.test/x
+# the other browsers, by the names that scope-guard knows
+others=(mcp__Claude_in_Chrome__navigate mcp__Claude_Browser__navigate mcp__chrome-devtools__navigate_page
+  mcp__computer-use__open mcp__remote-devices__open mcp__puppeteer__puppeteer_navigate mcp__selenium__open)
+for tool in "${others[@]}"; do fetch block "$tool" https://a.prog.test/x; done
+for tool in mcp__firefox-b__navigate_page mcp__firefox-c__evaluate_script mcp__chromium__navigate_page mcp__some_server__note; do
+  fetch allow "$tool" https://a.prog.test/x
+done
 guarded block traffic-guard \
   '{"tool_name":"mcp__claude_ai_Firecrawl__crawl","tool_input":{"domain":"a.prog.test"}}'
 printf 'Required header: none\n' >"$fixture/program.md"
@@ -432,7 +439,7 @@ rm "$fixture/program.md"
 burp allow send_http1_request "$(raw '')"
 
 for tool in Bash Monitor mcp__burp__send_http1_request mcp__burp__create_repeater_tab_http2 \
-  "${unproxied[@]}"; do
+  "${unproxied[@]}" "${others[@]}"; do
   sent traffic-guard "$tool"
 done
 
@@ -683,7 +690,7 @@ done
 browse allow mcp__some_server__run '{"excludeDomains":["shared.test"]}'
 # the name in a Burp request picks the site, whatever address it is sent to
 name_in() { # <allow|block> <tool> <tool_input without the target>
-  guarded "$1" traffic-guard "$(jq -n --arg t "mcp__burp__$2" --argjson i "$3" \
+  guarded "$1" scope-guard "$(jq -n --arg t "mcp__burp__$2" --argjson i "$3" \
     '{tool_name:$t,tool_input:($i + {targetHostname:"mine.shared.test"})}')"
 }
 for tool in send_http1_request create_repeater_tab send_to_intruder; do
@@ -923,6 +930,118 @@ printf '%s\n' '*.acme.test' 203.0.113.0/24 https://www.acme.test/ >"$fixture/sco
 call allow "$(shell 'curl -s https://www.acme.test/merchant')"
 hooks=$checked_in
 
+# --- Gaps found in the attack round of December 2026 ----------------------------------------
+printf '%s\n' '*.acme.test' '!no.acme.test' '!*.int.acme.test' '!dev-*.acme.test' 203.0.113.0/24 \
+  '!203.0.113.128/25' >"$fixture/scope.txt"
+on='https://app.acme.test'
+# the host that gets the request decides, not an address in its query
+printf '%s\n' "evil.example/go?to=$on/" >"$fixture/query.txt"
+for host in evil.example no.acme.test no%2eacme.test; do
+  for rest in '/go?to=' '?u=' '#' '\x?u='; do
+    call 'scope-guard: Bash:' "$(shell "curl -s '$host$rest$on/'")"
+    call 'scope-guard: Bash:' "$(shell "nuclei -u '$host$rest$on/' -rl 5 -c 5 -etags dos")"
+    call 'some_server__open:' "$(tool mcp__some_server__open "$(jq -n --arg u "no.acme.test$rest$on" '{url:$u}')")"
+  done
+done
+# ... and the one in the query is still refused where it was before
+call 'no.acme.test is marked' "$(tool mcp__some_server__open '{"url":"app.acme.test/go?to=https://no.acme.test"}')"
+call 'no.acme.test is marked' "$(tool Monitor '{"ws":{"url":"app.acme.test/go?to=https://no.acme.test"}}')"
+call 'a redirect can lead out of scope' "$(shell "wget -O x 'localhost/go?to=$on/'")"
+# curl asks the host after the @, and a browser the one before the backslash
+call 'evil.example is not in scope.txt' "$(shell "curl -s '$on\\@evil.example/'")"
+call 'evil.example is not in scope.txt' "$(shell "curl -s 'https://evil.example\\@app.acme.test/'")"
+call 'no.acme.test is marked' "$(tool mcp__some_server__open '{"url":"https://app.acme.test\\@no.acme.test/"}')"
+call allow "$(shell "printf '$on\\n' | sort")"
+call 'targets that scope.txt does not allow' "$(shell 'httpx -l query.txt -rl 5 -t 5')"
+same "$(printf '%s\n' "evil.example/go?to=$on/" "no.acme.test?u=$on" "no%2eacme.test/x?u=$on" \
+  'app.acme.test/x?u=https://evil.example/' "$on/x?u=https://evil.example/" | filter --filter)" \
+  "app.acme.test/x?u=https://evil.example/ $on/x?u=https://evil.example/ " 'the filter with addresses in a query'
+
+# a "!" host that reaches the tool from elsewhere in the command
+for command in 'H=no.acme.test; curl -sI $H' 'H=no.acme.test; openssl s_client -connect $H:443 </dev/null' \
+  'for h in app.acme.test no.acme.test; do curl -s $h; sleep 1; done' 'echo no.acme.test | xargs -n1 dig +short' \
+  "printf 'no.acme.test\\n' | xargs -I{} ssh {}" $'while read h; do dig $h; done <<EOF\nno.acme.test\nEOF' \
+  "python3 -c 's.send(b\"GET / HTTP/1.1\\r\\nHost: no.acme.test\\r\\n\\r\\n\")'" 'dig `head -1 names`; echo no.acme.test' \
+  "python3 -c 'get(\"no.acme.test\".strip())'" 'H=${H:-no.acme.test}; curl -sI $H' 'H=${1-no.acme.test}; nc -z $H 443' \
+  'curl -s ${x:-no.acme.test}'; do
+  call 'no.acme.test is marked out of scope' "$(shell "$command")"
+done
+call 'in a command that runs nothing else' "$(shell "echo 'no.acme.test is excluded' >> notes.md; curl -s $on/\$ID")"
+# ... or is put together there
+for command in 'curl -s https://{no,app}.acme.test/' "curl -s 'https://{app,no}.acme.test/x'" \
+  'for h in app no; do curl -s https://$h.acme.test/; sleep 1; done' 'S=no; curl -s "https://${S}.acme.test/"' \
+  'D=acme.test; for s in app no; do dig +short "$s.$D"; done' 'S=no; H=$S.acme.test; ssh "$H"' \
+  'L="app no"; for s in $L; do ping -c1 $s.acme.test; done' 'L=(app no); for s in "${L[@]}"; do ping -c1 $s.acme.test; done' \
+  'echo "$(for s in app no; do dig +short $s.acme.test; done)"' "bash -c 'for s in app no; do dig \$s.acme.test; done'" \
+  'S=app && dig $S.acme.test && S=no && dig $S.acme.test' '[ -f x ] && S=app || S=no; dig $S.acme.test' 'declare S=app S=no; dig $S.acme.test' \
+  'nuclei -u https://{app,no}.acme.test -rl 5 -c 5 -etags dos' 'exec 3<>/dev/tcp/{app,no}.acme.test/443' \
+  $'python3 - <<\'EOF\'\nfor h in ("app", "no"):\n    get(f"https://{h}.acme.test/")\nEOF'; do
+  call 'no.acme.test is marked out of scope' "$(shell "$command")"
+done
+call '203.0.113.200 is marked out of scope' "$(shell 'for i in 5 200; do ping -c1 203.0.113.$i; done')"
+# ... of parts that the command does not show
+for command in 'S=$(cat sub); curl -s https://$S.acme.test/' 'curl -s "https://`cat sub`.acme.test/"' \
+  'while read -r s; do curl -s https://$s.acme.test/; sleep 1; done < subs.txt' 'dig ${1:-app}.acme.test' \
+  'cat subs.txt | xargs -I{} dig {}.acme.test' 'dig $(cat env)-1.acme.test' 'S=app; read S; dig $S.acme.test' \
+  $'python3 - <<\'EOF\'\nfor h in open("subs.txt"):\n    get(f"https://{h}.acme.test/")\nEOF' \
+  "python3 -c 'get(\"https://%s.acme.test/\" % h)'" "node -e 'fetch(\`https://\${h}.acme.test/\`)'" \
+  "python3 -c 'get(\"https://{}.acme.test\".format(h))'" 'dig no.$(cat domain)' 'ping -c1 203.0.113.$((i+1))'; do
+  call 'Write each host out' "$(shell "$command")"
+done
+call 'may be *.int.acme.test' "$(shell 'dig x$S.acme.test')"
+call 'may be dev-*.acme.test' "$(shell 'dig $S-1.acme.test')"
+call 'may be 203.0.113.128/25' "$(shell 'for i in $(seq 9); do ping -c1 203.0.113.$i; done')"
+# loops over names in scope, and variables in other places, go on as before
+everyday=('for s in www api; do curl -sI https://$s.acme.test/ | sed "s/x/y/"; sleep 1; done'
+  'D=acme.test; for s in www api; do dig +short "$s.$D"; done' 'for i in {1..3}; do dig +short web$i.acme.test; done'
+  'L=(www api); for s in "${L[@]}"; do dig $s.acme.test; done' "timeout 9 bash -c 'for s in www api; do dig \$s.acme.test; done'"
+  'curl -s https://{www,api}.acme.test/' 'while read -r h; do dig +short "$h"; done < hosts.txt'
+  "curl -s $on/\$ID -H \"Authorization: Bearer \$H.\$P.\" -o \"out/\$a.\$b\"" "curl -s $on/ -d '{\"a\":{\"b\":\"c.d\"},\"e\":\"f\"}'"
+  "curl -s $on/app.js | grep -oE '(www|api)\\.acme\\.test'" 'dig +short 203.0.113.$i.example' "curl -s $on/ | jq '.a.b'" 'curl -s "$url"'
+  "while read -r id; do curl -s $on/\$id -o out.\$id; sleep 1; done < ids.txt" 'ping -c1 198.51.100.$i'
+  'while read -r s; do echo "$s.acme.test"; done < subs.txt | bash .claude/hooks/scope-guard --filter'
+  'S=www && dig $S.acme.test && S=api && dig $S.acme.test' 'S=www && T=no && dig $S.acme.test' 'H=${H:-app.acme.test}; curl -sI $H'
+  $'python3 - <<\'EOF\'\nHOSTS = [\n    "www",\n    "api",\n]\nfor h in HOSTS:\n    get(f"https://{h}.acme.test/").json()["no"]\nEOF')
+for command in "${everyday[@]}"; do call allow "$(shell "$command")"; done
+printf '%s\n' '*.acme.test' >"$fixture/scope.txt"  # with nothing excluded, no part of a name has to be known
+call allow "$(shell 'S=$(cat sub); curl -s https://$S.acme.test/')"
+
+# names in what a browser runs, and in the address of a page that fetches another one
+printf '%s\n' '*.acme.test' '!no.acme.test' '!203.0.113.128/25' >"$fixture/scope.txt"
+script() { tool "${2:-mcp__firefox__evaluate_script}" "$(jq -n --arg f "() => { $1 }" '{function:$f}')"; }
+for code in "fetch('//no.acme.test/')" "fetch('https:/no.acme.test/')" "fetch('https://' + 'no.acme.test')" \
+  "location.host = 'no.acme.test'" "fetch('https://no.acme.test/')"$'\x01' "x('https%3A%2F%2Fno.acme.test')"; do
+  call 'no.acme.test is marked out of scope' "$(script "$code")"
+done
+call 'no.acme.test is marked out of scope' \
+  '{"tool_name":"mcp__firefox__evaluate_script","tool_input":{"function":"() => fetch(\"https://no.acme.test/\") // \u0000"}}'
+for server in Claude_in_Chrome Claude_Browser Claude_Preview computer-use remote-devices chrome-devtools puppeteer; do
+  call 'no.acme.test is marked out of scope' "$(script "fetch('//no.acme.test/')" "mcp__${server}__run")"
+done
+fire=mcp__claude_ai_Firecrawl__firecrawl
+for url in https://reader.example/https://no.acme.test/ 'https://reader.example/?u=https%3A%2F%2Fno.acme.test'; do
+  for name in WebFetch "${fire}_scrape"; do
+    call 'no.acme.test is marked out of scope' "$(tool "$name" "$(jq -n --arg u "$url" '{url:$u}')")"
+  done
+done
+call 'no.acme.test is marked out of scope' "$(tool "${fire}_agent" '{"prompt":"read no.acme.test"}')"
+call allow "$(tool "${fire}_search" '{"query":"no.acme.test outage"}')"
+call allow "$(tool WebFetch '{"url":"https://docs.example/","prompt":"does it name no.acme.test?"}')"
+call allow "$(script 'return document.title + location.host')"
+call allow "$(tool mcp__some_server__save_note '{"text":"no.acme.test is excluded"}')"
+
+# the address that was asked for stands in the reason, not the start of the range
+call 'scope-guard: Bash: 203.0.113.200 is marked out of scope' "$(shell 'curl -s http://203.0.113.200/')"
+# a long body is no reason to run out of time
+for body in "$(printf '%0200000d' 0)" "$(printf 'a=b&%.0s' {1..40000})" "$(printf '{"n":"%s.js"},' {1..12000})"; do
+  mine || continue
+  if ! jq -Rs '{tool_name:"Bash",tool_input:{command:.}}' <<<"curl -s $on/ -d '$body'" |
+    CLAUDE_PROJECT_DIR="$fixture" timeout 10 bash "$hooks/scope-guard"; then
+    failures=$((failures + 1))
+    echo "FAIL scope-guard is slow, or refuses, on a long body: ${body:0:20}"
+  fi
+done
+
 # --- Imported folders -----------------------------------------------------------------------
 # Their rules come from the state folder, and the guards run from outside the project folder.
 # shellcheck disable=SC2064  # $fixture changes below
@@ -1021,9 +1140,35 @@ testing=(
   "$(tool mcp__chromium__new_page '{"url":"http://localhost/","script":"fetch(\"//app.acme.test\")"}')"
   "$(tool mcp__chromium__new_page '{"url":"http://localhost/","script":"location = \"https:app.acme.test\""}')"
   "$(tool mcp__claude-in-chrome__computer '{"action":"left_click"}')"
+  "$(tool mcp__Claude_in_Chrome__computer '{"action":"left_click"}')" "$(tool mcp__Claude_Browser__computer '{}')"
+  "$(tool mcp__Claude_Preview__preview_click '{}')" "$(tool mcp__computer-use__left_click '{}')"
+  "$(tool mcp__remote-devices__tap '{}')" "$(tool mcp__chrome-devtools__click '{}')"
+  "$(tool mcp__puppeteer__puppeteer_click '{}')" "$(tool mcp__selenium__click '{}')"
   "$(tool mcp__claude_ai_Firecrawl__firecrawl_search '{"query":"acme"}')"
   "$(tool mcp__some_server__fetch '{"urls":["app.acme.test"]}')"
+  # an own machine in the query does not get the request
+  "$(shell "curl -s 'app.acme.test/x?u=http://git.lab.example/'")" "$(shell "xh get 'app.acme.test?u=http://localhost/'")"
+  "$(tool mcp__some_server__open '{"url":"app.acme.test/x?u=http://git.lab.example/"}')"
+  "$(tool Monitor '{"ws":{"url":"app.acme.test#ws://localhost/"}}')"
+  # what another command starts
+  "$(shell "tmux new-session -d -s scan 'python3 findings/poc.py'")" "$(shell 'tmux new -d -s scan findings/go')"
+  "$(shell 'screen -dmS scan bash findings/poc.sh')" "$(shell "script -qc 'nuclei -l urls.txt' log.txt")"
+  "$(shell 'systemd-run --user python3 findings/poc.py')" "$(shell 'strace -f -o log python3 findings/poc.py')"
+  "$(shell 'unbuffer python3 findings/poc.py')" "$(shell 'busybox sh findings/poc.sh')" "$(shell 'coproc python3 findings/poc.py')"
+  "$(shell 'poetry run python findings/poc.py')" "$(shell 'uv run pytest findings/test_poc.py')"
+  "$(shell 'pytest findings/test_poc.py')" "$(shell 'ipython findings/poc.py')" "$(shell 'tsx findings/poc.ts')"
+  "$(shell 'java -jar findings/poc.jar')" "$(shell 'ksh findings/poc.ksh')" "$(shell 'fish findings/poc.fish')"
+  "$(shell 'expect findings/poc.exp')" "$(shell 'at now < findings/poc')" "$(shell "trap 'bash findings/poc.sh' EXIT")"
+  "$(shell 'docker run --rm -v ./findings:/f python python3 /f/poc.py')" "$(shell 'docker compose up')"
+  "$(shell 'docker run --rm projectdiscovery/nuclei -l urls.txt')" "$(shell 'nix run .#poc')"
+  "$(shell 'nix run github:projectdiscovery/nuclei -- -l urls.txt')" "$(shell 'python3 tools/poc.py')"
+  "$(shell 'jq . <(nuclei -l urls.txt -jsonl)')" "$(shell "parallel -a urls.txt 'curl -s {}'")"
+  # a host or a list that nobody can see here
+  "$(shell 'openssl s_client -connect "$H:443"')" "$(shell 'w3m $(cat url)')" "$(shell 'lynx -dump `cat url`')"
+  "$(shell 'psql -h "$H"')" "$(shell 'rsync -a x "$H:/"')" "$(shell 'curl -s http://localhost/ `cat url`')"
+  "$(shell 'whatweb -i urls.txt')" "$(shell 'testssl --file urls.txt')" "$(shell 'sslscan --targets=urls.txt')"
 )
+printf '#!/bin/sh\n' >"$fixture/findings/go" && chmod +x "$fixture/findings/go"
 # harmless: what a stop leaves alone, among it the way out of it and the user's own machines
 harmless=(
   "$(shell 'ls')" "$(shell 'cat rules/rules.md findings/poc.py')" "$(shell "grep -rn $on/ notes.md | sort")"
@@ -1043,6 +1188,13 @@ harmless=(
   "$(tool mcp__chromium__navigate_page '{"type":"url","url":"http://git.lab.example/x?a=1&b=2"}')"
   "$(tool mcp__some_server__save_note '{"text":"https://app.acme.test/ answers"}')"
   "$(tool mcp__some_server__fetch '{"url":"https://elsewhere.example/"}')"
+  "$(shell 'grep -rn curl findings/')" "$(shell 'git diff findings/poc.py')" "$(shell 'which nuclei curl')"
+  "$(shell "git commit -m 'Add curl and python3 to the notes'")" "$(shell 'pkill -f nuclei')"
+  "$(shell 'gh pr create --title curl --body "$(cat notes.md)"')" "$(shell 'nix build ".#$NAME"')"
+  "$(shell 'openssl dgst -sha256 "$F"')" "$(shell 'openssl x509 -in cert.pem -text')" "$(shell 'nix develop -c jq . x.json')"
+  "$(shell 'nix run nixpkgs#jq -- . x.json')" "$(shell 'tmux ls')" "$(shell 'tmux attach -t nuclei')" "$(shell 'docker ps')"
+  "$(shell 'jq . <(cat x.json)')" "$(shell 'watch -n 5 ls findings')" "$(shell 'whatweb http://localhost:3000/')"
+  "$(shell 'semgrep --config p/python src')"
 )
 # stops <part of the reason>: all of it, or with `short` a few calls of each kind
 stops() {
@@ -1149,6 +1301,7 @@ for change in '.methods["automated-scanning"]="unclear"' '.methods["automated-sc
     "$(shell 'httpx -l mixed.txt -rl 1 -t 1')" "$(shell "echo \"\`$scan\`\"")" "$(shell "$scan -H -h")" \
     "$(shell "nuclei -u http://git.lab.example -u $on -rl 1 -c 1 -etags dos")" \
     "$(shell "nuclei -u http://git.lab.example -H 'Host: app.acme.test' -rl 1 -c 1 -etags dos")" "${fuzz[@]}" \
+    "$(shell "nuclei -u 'app.acme.test/x?u=http://git.lab.example/' -rl 1 -c 1 -etags dos")" \
     "$(tool mcp__burp__send_to_intruder "$(request localhost / app.acme.test)")" \
     "$(tool mcp__zap__zap_start_spider "{\"target\":\"$on\"}")"; do
     call 'automated-scanning' "$json"
@@ -1162,6 +1315,9 @@ for json in "${fuzz[@]}"; do call 'brute-force' "$json"; done
 for json in "$(shell "$scan")" "${own_scans[@]}"; do call allow "$json"; done
 rule .
 for json in "${fuzz[@]}"; do call allow "$json"; done
+call 'evil.example is not in scope.txt' "$(shell "curl -s 'evil.example/x?u=http://git.lab.example/'")"
+same "$(printf '%s\n' 'app.acme.test/x?u=http://git.lab.example/' 'git.lab.example/x?u=https://app.acme.test/' |
+  filter --filter-own)" 'git.lab.example/x?u=https://app.acme.test/ ' 'the filter for own machines, with addresses in a query'
 
 # the lower of the two rates
 at() { shell "nuclei -u $on -rl $1 -c 1 -etags dos"; }
@@ -1336,6 +1492,22 @@ done
 echo '!no.acme.test' >>"$fixture/scope.txt"
 for json in "$click" "$chromium" "$send"; do call allow "$json"; done
 same "$(filter --started burp)" ' ' 'a folder that was never imported needs no restart'
+# ... unless guards that ask for an import find the template's own in it
+touch "$hooks/require-import"
+call allow "$(shell "curl -s $on/")"
+mkdir -p "$fixture/.claude/hooks" && cp "$hooks/scope-guard" "$hooks/state-root" "$fixture/.claude/hooks/"
+stops 'this folder was never imported' short
+call 'run program-rules import' "$click"
+fixture="$top/acme"
+call allow "$(shell "curl -s $on/")"
+rm "$hooks/require-import"
+# in the folder's own hooks, the file counts for that copy of the guards only
+fixture="$top/plain"
+touch "$fixture/.claude/hooks/require-import"
+call allow "$(shell "curl -s $on/")"
+same "$(CLAUDE_PROJECT_DIR=$fixture bash "$fixture/.claude/hooks/scope-guard" --program | jq -r '.stop[:30]')" \
+  'this folder was never imported' "the folder's own copy with require-import"
+rm -r "$fixture/.claude"
 # the list of imported folders decides which rules hold, so it has to be readable
 cp "$decisions/folders" "$top/folders"
 for text in 'acme' 'a/b\t/x' 'acme\trelative' '\t/x' 'acme\t/x\t/y'; do
@@ -1364,6 +1536,155 @@ for command in 'cat paths.txt repos.txt rules/rules.md tools/check-scope' 'sort 
   'cp x.yaml src/app/rules/x.yaml' 'mkdir -p recon/rules' 'cp x tools/notes.py'; do
   call allow "$(shell "$command")"
 done
+# ... by other ways to write a file, and to name one
+for command in 'cp x tools/browsers.py' "python3 -c 'open(\"tools/browsers.py\",\"w\")'" "sed -i '/no.acme/d' *.txt" \
+  'rm *.txt' "F=scope.txt; echo '*' >> \"\$F\"" "F=scope.txt; echo '*' >> \${F}" 'for f in notes.md scope.txt; do rm $f; done' \
+  "awk -i inplace '!/no.acme/' scope.txt" "yq -i '.x=1' .claude/settings.json" 'tar xf x.tar -C .claude/hooks' \
+  'tar -xf x.tar scope.txt' 'unzip -o x.zip -d .claude/hooks' "cp x $records/burp-8083.json" "rm $records/acme/config.json" \
+  "echo '{}' > $records/acme/started-firefox.json" 'rm "$XDG_DATA_HOME"/bug-bounty/*.json' \
+  'echo x > $(pwd)/paths.txt' 'rm "$(pwd)/paths.txt"' 'find . -name scope.txt -exec sed -i s/a/b/ {} +' \
+  "find . -name '*.txt' -exec rm {} \\;" 'find .claude/hooks -type f -exec chmod +x {} +' \
+  'cp ../other/scope.txt .' 'cp ../other/scope.txt "$PWD"' 'install -m 644 /tmp/x/program.md ./' 'rsync /tmp/x/scope.txt .' \
+  'ln -sf /tmp/x/paths.txt .' "cp x/burp-8083.json $records" "cp x/started-firefox.json $records/acme/" \
+  "D=$records; echo 1 > \$D/burp-8083.json"; do
+  call "are the user's to change" "$(shell "${command/\"\$XDG_DATA_HOME\"/$XDG_DATA_HOME}")"
+done
+mkdir -p "$fixture/recon" && touch "$fixture/recon/a.txt"
+for command in 'rm recon/*.txt' 'F=notes.md; echo x >> "$F"' 'tar xf src.tar -C src' 'tar -cf hooks.tar -C .claude hooks' \
+  'unzip -l x.zip' "awk '/x/' scope.txt" "yq .x .claude/settings.json" "echo x > recon/burp-1.json" "ls $records" \
+  'echo x > $(pwd)/notes.md' 'find . -name scope.txt -exec cat {} +' "find recon -name '*.txt' -exec rm {} +" \
+  'cp scope.txt /tmp/' 'cp scope.txt findings/' 'cp findings/a.md .' 'cp -r src/widget /tmp/w'; do
+  call allow "$(shell "$command")"
+done
+# ... and the editing tools ask the user first
+for path in paths.txt repos.txt 'tools/**'; do
+  same "$(jq --arg r "Edit(/$path)" '.permissions.ask | index([$r]) != null' "$checked_in/../settings.json")" true "the question for $path"
+done
+# a folder that was never imported may have its own rules/
+for command in 'cp x rules/semgrep.yaml' "python3 -c 'open(\"rules/x.yaml\",\"w\")'"; do
+  fixture="$top/both-links"
+  call "are the user's to change" "$(shell "$command")"
+  fixture="$top/plain"
+  call allow "$(shell "$command")"
+done
+# git throws away what the user wrote but did not commit
+if command -v git >/dev/null; then  # the build for `nix flake check` has none
+  in_git() { GIT_CONFIG_GLOBAL=/dev/null git -C "$fixture" -c user.name=x -c user.email=x@example.test "$@"; }
+  in_git init -q && in_git add scope.txt && in_git commit -qm x
+  undo=('git stash' 'git stash push -m x' 'git checkout .' 'git checkout -- .' 'git restore .'
+    'git -C . stash' 'git -C "$PWD" checkout .' 'git --no-pager -c core.x=y stash' 'git reset --hard' 'git reset -q --hard HEAD')
+  for command in "${undo[@]}"; do call allow "$(shell "$command")"; done
+  echo '!new.acme.test' >>"$fixture/scope.txt"
+  for command in "${undo[@]}"; do call 'changes that are not committed' "$(shell "$command")"; done
+  git init -q "$fixture/src/widget"  # a clone has nothing of the user's to lose
+  for command in 'git -C src/widget stash' 'git -C src/widget checkout .' 'cd src/widget && git stash'; do
+    call allow "$(shell "$command")"
+  done
+fi
+for command in 'git reset' 'git reset --soft HEAD~1' 'git stash list' 'git stash push notes.md' 'git checkout main' 'git restore src' 'git restore --staged .'; do
+  call allow "$(shell "$command")"
+done
+fixture="$top/acme"
+
+# --- What other commands carry ---------------------------------------------------------------
+settled
+fast="nuclei -u $on -rl 500 -c 1 -etags dos"
+for command in "tmux new-session -d -s nuclei '$fast'" "tmux new -d $fast" "tmux send-keys -t x '$fast' Enter" \
+  "screen -dmS s $fast" "script -qc '$fast' x.log" "docker run --rm --name curl projectdiscovery/nuclei:v3 ${fast#nuclei}" \
+  "podman run --rm --network host img $fast" "docker run --rm img sh -c '$fast'" "systemd-run --user $fast" \
+  "strace -f $fast" "unbuffer $fast" "taskset -c 1 $fast" "coproc $fast" "coproc N { $fast; }" "busybox env $fast" \
+  "nix run github:projectdiscovery/nuclei -- ${fast#nuclei}" "nix run nixpkgs#nuclei ${fast//-/ -}" "function g { $fast; }; g" \
+  "echo \"\`$fast\`\"" "cat <($fast)" $'cat <<EOF\n$('"$fast"$')\nEOF' "X=\$($fast)" "$fast -H -h -silent" "timeout 9 sh -c '$fast'" \
+  "X=\"\$($fast | grep -E \"(a|b)\")\"" "echo \"\$(printf '%s)' 1; $fast)\"" "echo \"\$(cat \"a (1).txt\"; $fast)\"" "cat <<< \"\$($fast)\"" \
+  "trap '$fast' EXIT" "alias x='$fast'" "{fd}>/dev/null $fast"; do
+  call 'traffic-guard: nuclei' "$(shell "$command")"
+done
+call 'arjun needs' "$(shell "python3 -m arjun -u $on/api")"
+call 'cannot verify the rate of nikto' "$(shell "nix run nixpkgs#nikto -- -h $on")"
+call 'cannot verify the rate of nikto' "$(shell "nikto -h $on")"
+for command in "X=\$($scan)" "X=\"\$($scan)\"" "echo \"\`$scan\`\"" "tmux new -d -s nuclei '$scan'" "python3 -m pip install httpx" \
+  'tmux kill-session -t nuclei' 'docker pull projectdiscovery/nuclei' 'nuclei -h' 'nuclei -version' "git commit -m 'Run \`$fast\`'" \
+  "X=\"\$($scan | grep -E \"(a|b)\")\"" "trap 'rm -f x' EXIT" "trap - EXIT" "alias ll='ls -la'" "echo \"\$(date \"+%F (%T)\")\""; do
+  call allow "$(shell "$command")"
+done
+# a redirect, and a header, in the places that a command can stand in
+printf 'Required header: X-Bounty: me\n' >"$fixture/program.md"
+for command in "diff <(curl -s $on/a) b" "echo x > >(curl -s $on/ -d @-)" "echo \"\`curl -s $on/a\`\"" \
+  $'cat <<EOF\n$(curl -s '"$on"$')\nEOF' "tmux new -d \"curl -s $on/\"" "docker run --rm curlimages/curl -s $on/" \
+  "nix run nixpkgs#curl -- -s $on/" "function g { curl -s $on/; }" "curl -s \`cat url\`" "X=\$(curl -s $on/); echo \"\$X\""; do
+  call 'requires a header' "$(shell "$command")"
+  call allow "$(shell "${command/ -s / -s -H \'X-Bounty: me\' }")"
+done
+call 'requires a header' "$(shell "nix run nixpkgs#curl $on/")"
+rm "$fixture/program.md"
+
+# the pause has to be in the loop that sends, and long enough for all that it sends
+for command in "for p in a b; do for i in 1 2; do curl -s $on/\$p/\$i; done; sleep 1; done" \
+  "for i in 1 2; do curl -s $on/\$i; done; for i in 1 2; do echo; sleep 1; done" \
+  "while true; do sh -c 'curl -s $on/'; done" "watch -n 0.1 curl -s $on/" "watch -n 0.1 'curl -s $on/'" \
+  "f() { curl -s $on/; }; while f; do :; done"; do
+  call 'at least 0.5 s' "$(shell "$command")"
+done
+call 'at least 1 s' "$(shell "for i in 1 2; do curl -s $on/a; curl -s $on/b; sleep 0.5; done")"
+call 'at least 1 s' "$(shell "for i in 1 2; do curl -s $on/a $on/b; sleep 0.5; done")"
+for command in "for i in 1 2; do curl -s $on/a; curl -s $on/b; sleep 1; done" "watch curl -s $on/" "watch -n 5 'curl -s $on/ | wc'" \
+  "for i in 1 2; do curl -s $on/a; sleep 0.5; curl -s $on/b; sleep 0.5; done" "while read -r p; do curl -s \"$on/\$p\"; sleep 0.5; done < words.txt" \
+  "for i in 1 2; do X=\$(curl -s $on/\$i); sleep 1; done" "for p in a b; do for i in 1 2; do curl -s $on/\$p/\$i; sleep 1; done; done"; do
+  call allow "$(shell "$command")"
+done
+# ... and hold up the next request, which a pause in the background does not
+call 'at least 0.5 s' "$(shell "for i in 1 2; do sleep 1 && curl -s $on/\$i & done")"
+call 'at least 0.5 s' "$(shell "for i in 1 2; do sleep 1 & curl -s $on/\$i; done")"
+for command in "for i in 1 2; do { curl -s $on/\$i; sleep 1; } & done" "for i in 1 2; do (sleep 1; curl -s $on/\$i) & done; wait" \
+  "for i in 1 2; do bash -c 'curl -s $on/; sleep 1' & done" \
+  "for p in a b; do for i in 1 2; do curl -s $on/\$p/\$i; sleep 1; done & done"; do
+  call 'Leave out the `&`' "$(shell "$command")"
+done
+for command in "for i in 1 2; do curl -s $on/\$i & sleep 1; done; wait" "for i in 1 2; do curl -s $on/\$i; sleep 1; done & wait" \
+  "(for i in 1 2; do curl -s $on/\$i; sleep 1; done) &" "{ for i in 1 2; do curl -s $on/\$i; sleep 1; done; } & wait" \
+  "for i in 1 2; do (curl -s $on/\$i | jq .); sleep 1; done" "for i in 1 2; do curl -s --noproxy 127.0.0.1 --oauth2-bearer a.b.c $on/\$i; sleep 0.5; done"; do
+  call allow "$(shell "$command")"
+done
+call 'a whole list without a pause' "$(shell 'wget --max-redirect=0 -i urls.txt')"
+for command in "seq 9 | xargs -I{} sh -c 'curl -s $on/{}'" "find . -exec sh -c 'curl -s $on/\$1' _ {} \\;" \
+  "seq 9 | parallel -j9 'curl -s $on/{}'" "xargs -a hosts.txt -I{} sh -c '$scan'"; do
+  call 'under xargs or parallel' "$(shell "$command")"
+done
+for command in "curl -s 'app.acme.test/u/[1-500]'" "U=$on; curl -s \"\$U/u/[1-500]\""; do
+  call 'a URL range' "$(shell "$command")"
+done
+call allow "$(shell "curl -s $on/ -d 'x[1-2]=3'")"
+# without a loop, a few requests are fine
+row() { printf "$2" $(seq "$1"); }  # row <how many> <format>
+call allow "$(shell "$(row 10 "curl -s $on/%d; ")")"
+call 'more than 10 requests' "$(shell "$(row 11 "curl -s $on/%d; ")")"
+call 'more than 10 requests' "$(shell "curl -s $(row 11 "$on/%d ")")"
+call allow "$(shell "$(row 11 "curl -s $on/%d; sleep 1; ")")"
+call allow "$(shell "$(row 2 "curl -s $on/%d & ")wait")"
+call 'more than 2 requests' "$(shell "$(row 3 "curl -s $on/%d & ")wait")"
+call allow "$(shell "$(row 6 "curl -s $on/%d & sleep 0.5; ")wait")"
+
+# scanners are known by more names where the program does not allow them
+rule '.methods["automated-scanning"]="banned"'
+for command in "whatweb $on" 'testssl app.acme.test' 'sslscan app.acme.test' "hydra -l admin -P pw.txt app.acme.test ssh" \
+  "medusa -h app.acme.test -u admin" "dirb $on" "uvx dirsearch -u $on" "zap.sh -cmd -quickurl $on" "nikto -h $on" \
+  "python3 -m arjun -u $on" "docker run --rm projectdiscovery/nuclei -u $on" "nix run nixpkgs#thc-hydra -- app.acme.test ssh" \
+  "tmux new -d '$scan'" "whatweb -i urls.txt"; do
+  call 'automated-scanning' "$(shell "$command")"
+done
+for command in 'whatweb http://localhost:3000/' 'sslscan --version' 'testssl -h' 'hydra -h' 'which whatweb'; do
+  call allow "$(shell "$command")"
+done
+rule '.methods["brute-force"]="banned"'
+for command in "hydra -l admin -P pw.txt app.acme.test ssh" "dirsearch -u $on" "$scan -tags bruteforce" \
+  "$scan -t http/default-logins/"; do
+  call 'brute-force' "$(shell "$command")"
+done
+for command in "$scan,bruteforce,default-login" "whatweb $on" "$scan -t recon/templates/x.yaml"; do call allow "$(shell "$command")"; done
+settled
+fixture="$top/plain"
+for command in "whatweb $on" 'testssl app.acme.test' "uvx dirsearch -u $on"; do call allow "$(shell "$command")"; done
+fixture="$top/acme"
 
 printf 'part %d %d %d\n' "$total" "$shared" "$ran"
 ((failures == 0))

@@ -88,4 +88,7 @@ browsers and Burp already send and adds no requests of its own.
 No rate or concurrency flag, or one above the limit; two scanners at once;
 redirect following; fuzzing a host name; targets piped or read from stdin; a
 target list with an out-of-scope line, or one the same command could still
-change; parallel or unpaced `curl`.
+change; parallel or unpaced `curl`; a path that `paths.txt` lists, in any spelling;
+`nuclei`, `katana` and `arjun` on a host with rules for paths; and in a folder with a
+`rules` link every scanner, unless the program allows automated scanning. `ffuf` and
+Burp Intruder also need brute force to be allowed.

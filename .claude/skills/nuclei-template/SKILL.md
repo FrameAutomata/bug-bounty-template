@@ -12,7 +12,9 @@ candidates; only `validate-finding` confirms one.
 
 - Read `program.md` first. Do not write a check for an excluded bug class:
   missing headers, version banners and CVE fingerprints without a working proof
-  are usually excluded.
+  are usually excluded. In a folder with a `rules` link, ask
+  `check-scope <url> <bug type> nuclei` first. On a host with rules for paths the
+  guards refuse nuclei, because it picks its own paths.
 - Read-only by default: `GET`, `HEAD`, `OPTIONS`. Anything that changes state,
   sends mail or creates records needs the user's approval.
 - No `code`, `file` or `javascript` protocols, no payload lists, no `race`,

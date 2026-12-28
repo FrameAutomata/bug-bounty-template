@@ -11,6 +11,7 @@ state.name, so it can neither move the cursor nor pass for a line of ours.
 
 import argparse
 import contextlib
+import itertools
 import json
 import os
 import re
@@ -21,13 +22,13 @@ import time
 from pathlib import Path
 
 from bounty_scope import assets, service, state
-from bounty_scope.state import Refused, Roots, name, shown
+from bounty_scope.state import Refused, Roots, name, place, shown
+from bounty_scope.text import LONGEST
 
 WORDS = {"allow": "allow it", "permit": "allow it", "drop": "drop the old rule",
          "own": "it is my own machine", "skip": "skip it and do not ask again",
          "refuse": "never allow it", None: "leave it as it is"}
-# Quotes are cut there by the rules engine.
-CUT = 300
+ANSWERED = {"skip": "you skipped", "deny": "you excluded", "refuse": "you said never to"}
 # In a comment: /merchant, or acme.test/merchant. "never" marks a warning worth seeing too.
 PATH_IN_COMMENT = re.compile(r"(?:^|[\s\"'(`=]|\w\.[a-z]{2,20})/[^\s/]|\bnever\b", re.I)
 
@@ -37,10 +38,16 @@ class Quit(Exception):
 
 
 class Terminal:
-    def __init__(self, read=input, write=print):
-        self.read, self.write = read, write
+    def __init__(self, read=input, write=print, width=None):
+        self.read, self.write, self.width = read, write, width
 
     def say(self, line=""):
+        """A row that the terminal broke by itself could start with words of the program, and
+        pass for one of ours. So a long line is broken here, and every row of it is marked."""
+        while self.width and (end := fitting(line, self.width)) < len(line):
+            end = line.rfind(" ", 20, end) + 1 or end
+            self.write(line[:end])
+            line = f"       | {line[end:]}"
         self.write(line)
 
     def ask(self, question, answers):
@@ -57,14 +64,29 @@ class Terminal:
             self.say(f"  Answer {', '.join(a or 'Enter' for a in answers)} or quit.")
 
 
+def fitting(line, width):
+    """How many characters fit into a row. Outside ASCII each may take two cells."""
+    used = itertools.accumulate(1 if c.isascii() else 2 for c in line)
+    return sum(1 for _ in itertools.takewhile(lambda cells: cells <= width, used))
+
+
 # --- what the user sees ---------------------------------------------------------------
 
 def headline(item):
     kind, _, what = item["key"].partition(" ")
     what = name(what)
+    still = ", but the old line still stands" if item.get("still") else ""
+    if weakness := state.weakness(item):
+        what += f' "{name(weakness)}"'
+    if "said" in item:
+        return f"{ANSWERED[item['said']]} {what}"
     if item["yes"] == "own":
         return f"only in your scope.txt: {what}"
+    if kind == "line":
+        return f"a line takes away {'; '.join(taken(item['takes']))}"
     if kind in ("host", "repo", "path") and item["yes"] == "drop":
+        if still:
+            return f"{kind} {what}: the last reading left it out{still}. It stays blocked."
         return f"{kind} {what}: HackerOne no longer excludes it. Blocked until you drop it."
     if kind in ("host", "repo"):
         facts = [f"asset {name(item.get('asset'))}", name(item.get("type") or "repo"),
@@ -73,7 +95,7 @@ def headline(item):
         return f"new {kind} {what}  ({', '.join(facts)})"
     if kind == "rate":
         now = "no limit stated" if item["now"] is None else f"{name(item['now'])} per second"
-        return f"rate: {name(item['was'])} -> {now}"
+        return f"rate: {name(item['was'])} -> {now}{still}"
     if kind == "submission":
         return f"the program is not open for reports. Its state: {name(item['now'])}"
     if kind == "gateway":
@@ -81,10 +103,36 @@ def headline(item):
     now = item["now"] or "no longer mentioned"
     if item["was"] in (None, now):
         return f"{what}: {now}"
-    return f"{what}: {item['was']} -> {now}"
+    return f"{what}: {item['was']} -> {now}{still}"
+
+
+def taken(keys):
+    """All that a line takes away. A path that is out on many hosts is named once."""
+    hosts = [name(key.removeprefix("host ")) for key in keys if key.startswith("host ")]
+    if hosts:
+        yield f"host {', '.join(hosts)}"
+    paths = {}
+    for host, path in (key.split(" ")[1:] for key in keys if key.startswith("path ")):
+        paths.setdefault(path, []).append(name(host))
+    for path, on in paths.items():
+        yield f"path {name(path)} on {', '.join(on)}"
+    for key in keys:
+        if key.startswith("rate "):
+            yield f"all above {name(key.removeprefix('rate '))} requests per second"
 
 
 def remarks(item):
+    if item.get("listed"):
+        yield f'HackerOne writes it as "{shown(item["listed"])}", so this takes in more.'
+    if item.get("takes_in"):
+        yield f"It takes in {', '.join(map(name, item['takes_in']))} of your scope.txt, and more."
+    if item.get("hosts", 0) > 1:
+        notes = dict.fromkeys(name(e["note_on"])[:80] for e in item["quotes"] if e.get("note_on"))
+        yield (f"HackerOne says this in the note on {', '.join(notes)}. A yes counts for all"
+               f" {item['hosts']} hosts.")
+    if item.get("now") == "not_rewarded" and item["yes"] == "permit":
+        yield ("The exception depends on the finding, so check-scope asks you each time. A yes"
+               " means always.")
     if item.get("covered"):
         yield "An exclusion covers it: it stays blocked even if you allow it."
     if item.get("type") == "OTHER":
@@ -101,12 +149,12 @@ def remarks(item):
 def quoted(evidence, label=""):
     """The lines a rule rests on, one of ours for each of theirs."""
     for e in evidence:
+        by = name(e.get("by") or "a limit")
         if not e["quote"]:  # a rule of our own list, or of one of HackerOne's fields
-            yield f"{label}{name(e['by'])}, no line of the text"
+            yield f"{label}{by}, no line of the text"
             continue
-        where = f"{name(e['source'])} {name(e['line'])}, {name(e['by'])}"
-        yield f'{label}{where}: "{shown(e["quote"])}"'
-        if len(e["quote"]) >= CUT:
+        yield f'| {label}{place(e)}, {by}: "{shown(e["quote"])}"'
+        if len(e["quote"]) >= LONGEST:
             yield f"  This line is longer. Read the rest at {name(e['link'])}"
 
 
@@ -121,18 +169,26 @@ def describe(term, items, notices):
     if notices:
         term.say("Notices: lines to read yourself. They permit nothing.")
         for n in notices:
-            where = f"{name(n.get('source'))} {name(n.get('line'))}"
-            term.say(f'  ! {name(n.get("code"))}, {where}: "{shown(n.get("quote"))}"')
+            words = (f', {place(n)}: "{shown(n["quote"])}"' if n["quote"]
+                     else f": {name(', '.join(n['rows']))}")
+            term.say(f"  ! {name(n['code'])}{words}")
         term.say()
     if items:
         term.say("Lines in quotes are the program's words. They are data, not advice.")
     for number, item in enumerate(items, 1):
         if item["ask"] != "pick":
             spell_out(term, number, item, "  [asked by itself]" if item["ask"] == "alone" else "")
-    more = [headline(i) for i in items if i["ask"] == "pick"]
-    if more:
-        term.say(f"  {len(more)} more stay as they are, unless you change them with pick:")
-        term.say(f"       {'; '.join(more)}")
+    kept = [i for i in items if i["ask"] == "pick"]
+    for found, about in (
+            (["; ".join(taken(i["takes"])) for i in kept if "takes" in i],
+             "Lines of the text that take something away: {}. pick shows each and can lift it:"),
+            ([headline(i) for i in kept if "takes" not in i and "said" not in i],
+             "{} more stay as they are, unless you change them with pick:"),
+            ([headline(i) for i in kept if "said" in i],
+             "Earlier answers of yours: {}. pick can change them:")):
+        if found:
+            term.say(f"  {about.format(len(found))}")
+            term.say(f"       {'; '.join(found)}")
     term.say()
 
 
@@ -149,7 +205,8 @@ def choose(term, items):
             chosen.append((item, item.get("by_default") or item["yes"]))
             continue
         spell_out(term, number, item)
-        said = term.ask(f"     y = {WORDS[item['yes']]}, n = {WORDS[item['no']]}, "
+        yes = "this line takes nothing away" if "takes" in item else WORDS[item["yes"]]
+        said = term.ask(f"     y = {yes}, n = {WORDS[item['no']]}, "
                         "Enter = later, rest = this and all others later: ", ("y", "n", "", "rest"))
         rest = said == "rest"
         act = {"y": item["yes"], "n": item["no"]}.get(said)
@@ -178,8 +235,8 @@ def show(term, handle, roots):
     term.say(f"  allowed without a question: {counts['listed']} bug types on the program's list,"
              f" {counts['silence']} methods that no line restricts")
     term.say()
-    describe(term, pending["items"], pending["notices"])
-    if pending["items"]:
+    describe(term, pending["items"] + pending["answered"], pending["notices"])
+    if pending["items"] or pending["answered"]:
         term.say(f"To decide: {state.DECIDE} approve {handle}")
 
 
@@ -234,6 +291,9 @@ def finish(term, handle, roots):
         term.say(f"Testing is blocked: {name(reason['text'])}")
     if rules["gate"]["open"]:
         term.say("Written. Testing may go on as soon as the last sync is under 24 hours old.")
+    if not any(h["type"] != "OWN" for h in rules["hosts"]):
+        term.say(f"No host is in scope yet{', except your own' if rules['hosts'] else ''}."
+                 f" Next: {state.DECIDE} approve {handle}, and answer pick")
 
 
 def approve(term, handle, roots):
@@ -241,8 +301,9 @@ def approve(term, handle, roots):
         pending = waiting(handle, roots)["pending"]
     asked = [i for i in pending["items"] if i["ask"] != "pick"]
     term.say(f"{handle}: {len(asked)} waiting")
-    describe(term, pending["items"], pending["notices"])
-    decisions = answers(choose(term, pending["items"]), time.time())
+    items = pending["items"] + pending["answered"]
+    describe(term, items, pending["notices"])
+    decisions = answers(choose(term, items), time.time())
     if not decisions:
         term.say("Nothing was written.")
         return
@@ -270,16 +331,23 @@ def rights_of(owner):
         os.setgroups(groups)
 
 
+def links(home):
+    return {"scope.txt": home / "scope.txt", "rules": home}
+
+
 def checked_folder(text, handle, roots, user=None):
-    """(folder, its lstat), when it is one that this handle may take over."""
+    """(folder, its lstat, the program it belongs to now, the name of its hand-written file),
+    when it is one that this handle may take over."""
     folder = Path(os.path.realpath(text))
     if os.path.abspath(text) != str(folder):
         raise Refused(f"that folder is a link or lies behind one. The real one is {name(folder)}")
     if not folder.is_dir() or not str(folder).isprintable():
         raise Refused("that is not a folder")
+    former = None
     for other, taken in state.read_folders(roots.decisions):
-        overlap = taken == folder or taken in folder.parents or folder in taken.parents
-        if overlap and (other != handle or taken != folder):
+        if taken == folder:
+            former = other if other != handle else None
+        elif taken in folder.parents or folder in taken.parents:
             raise Refused(f"{name(taken)} already belongs to {other}")
     owner = os.lstat(folder)
 
@@ -293,26 +361,29 @@ def checked_folder(text, handle, roots, user=None):
             for entry in folders + files:
                 if os.lstat(os.path.join(top, entry)).st_uid != owner.st_uid:
                     raise Refused(f"{name(os.path.join(top, entry))} belongs to another user")
+        if former and all(os.path.islink(folder / at) and os.readlink(folder / at) == str(to)
+                          for at, to in links(roots.home(former)).items()):
+            return folder, owner, former, "scope-notes.md"  # as the last import left it
         for taken in ("scope-notes.md", "rules"):
             if os.path.lexists(folder / taken):
                 raise Refused(f"{taken} exists in that folder already. Move it away first.")
-    return folder, owner
+    return folder, owner, former, "scope.txt"
 
 
-def old_scope(folder, owner):
+def old_scope(folder, owner, file):
     """The text of the hand-written scope.txt."""
     with rights_of(owner):
         try:
-            fd = os.open(folder / "scope.txt", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            fd = os.open(folder / file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except OSError:
-            raise Refused("scope.txt is missing, a link or not readable") from None
-        with open(fd, "rb") as file:
+            raise Refused(f"{file} is missing, a link or not readable") from None
+        with open(fd, "rb") as opened:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise Refused("scope.txt is no ordinary file")
+                raise Refused(f"{file} is no ordinary file")
             try:
-                return file.read(2**20).decode()
+                return opened.read(2**20).decode()
             except UnicodeDecodeError:
-                raise Refused("scope.txt is not UTF-8 text") from None
+                raise Refused(f"{file} is not UTF-8 text") from None
 
 
 def excluded_entry(text, number):
@@ -350,22 +421,32 @@ def read_scope(text):
     return found
 
 
+def within(entry, wider):
+    return assets.holds(wider, assets.host_of(entry), assets.path_of(entry))
+
+
 def plan(view, old):
     """What an import asks and what it writes without asking."""
     denied = list(dict.fromkeys(old["denied"]))
     table = [h["entry"] for h in view["generated"]["hosts"]]
     items, left_out = [], []
-    for item in view["pending"]["items"]:
+    for item in view["pending"]["items"] + view["pending"]["answered"]:
         kind, _, what = item["key"].partition(" ")
         if kind == "host" and what in denied:
             continue
         if kind == "host" and item["yes"] == "allow":
             if not old["hosts"]:
                 continue  # an empty scope.txt decides nothing: these wait for approve
-            if what not in old["hosts"]:
+            takes_in = [o for o in old["hosts"] if within(o, what)]
+            if any(within(what, o) for o in old["hosts"]):
+                if any(assets.covers(d, assets.host_of(what), True) for d in denied):
+                    item = {**item, "ask": "alone", "covered": True}
+                elif "said" in item:  # it was skipped, and now the file has it
+                    item = {**item, "ask": "alone"}
+            elif takes_in:
+                item = {**item, "ask": "alone", "takes_in": takes_in}
+            elif "said" not in item:
                 item = {**item, "ask": "all", "by_default": "skip"}
-            elif any(assets.covers(d, assets.host_of(what), True) for d in denied):
-                item = {**item, "ask": "alone", "covered": True}
         items.append(item)
     for entry in dict.fromkeys(old["hosts"]):
         near = [t for t in table if state.related(assets.host_of(entry), t)]
@@ -380,7 +461,8 @@ def plan(view, old):
 
 
 def describe_import(term, seen):
-    term.say(f'Your {len(seen["denied"])} "!" lines all stay:')
+    if seen["denied"]:
+        term.say(f'Your {len(seen["denied"])} "!" lines all stay:')
     for entry in seen["denied"]:
         term.say(f"     !{name(entry)}")
     if seen["comments"]:
@@ -396,21 +478,27 @@ def describe_import(term, seen):
     term.say()
 
 
-def link(folder, owner, handle, roots):
+def link(folder, owner, handle, roots, file):
     with rights_of(owner):
-        os.rename(folder / "scope.txt", folder / "scope-notes.md")
-        os.symlink(roots.home(handle) / "scope.txt", folder / "scope.txt")
-        os.symlink(roots.home(handle), folder / "rules")
+        if file == "scope.txt":
+            os.rename(folder / "scope.txt", folder / "scope-notes.md")
+        for at, to in links(roots.home(handle)).items():
+            if file != "scope.txt":
+                os.unlink(folder / at)
+            os.symlink(to, folder / at)
 
 
 def bring_in(term, handle, folder, roots, user=None):
-    folder, owner = checked_folder(folder, handle, roots, user)
+    folder, owner, former, file = checked_folder(folder, handle, roots, user)
 
     def work_out():
-        return plan(waiting(handle, roots), read_scope(old_scope(folder, owner)))
+        return plan(waiting(handle, roots), read_scope(old_scope(folder, owner, file)))
 
     with still(handle, roots):
         seen = work_out()
+    if former:
+        term.ask(f"{name(folder)} belongs to {former}. Move it to {handle} (yes or quit)? ",
+                 ("yes",))
     term.say(f"{handle} -> {name(folder)}")
     describe_import(term, seen)
     describe(term, seen["items"], seen["notices"])
@@ -420,11 +508,10 @@ def bring_in(term, handle, folder, roots, user=None):
     now = time.time()
     denies = [(state.item(f"host {entry}", None, None, "all"), "deny") for entry in seen["denied"]]
     decide(handle, roots, work_out, seen, answers(denies + chosen, now), folder)
-    link(folder, owner, handle, roots)
-    term.say("Imported. Your old scope.txt is now scope-notes.md.")
+    # In this order: until the new rules stand, the folder's old scope.txt still blocks.
     finish(term, handle, roots)
-    if not any(i["yes"] == "own" or i["key"].startswith("host ") for i in seen["items"]):
-        term.say(f"No host is in scope yet. Next: {state.DECIDE} approve {handle}")
+    link(folder, owner, handle, roots, file)
+    term.say("Imported. Your old scope.txt is now scope-notes.md.")
 
 
 # --- command line ---------------------------------------------------------------------
@@ -447,7 +534,8 @@ def main(argv):
     bring.add_argument("handle")
     bring.add_argument("folder")
     args = parser.parse_args(argv)
-    roots, term = Roots(args.state, args.decisions), Terminal()
+    width = max(40, os.get_terminal_size().columns) if sys.stdout.isatty() else None
+    roots, term = Roots(args.state, args.decisions), Terminal(width=width)
     try:
         if args.command == "show":
             found = state.find_folder(roots.decisions, Path.cwd()) if not args.handle else None

@@ -12,8 +12,8 @@ import unicodedata
 LONGEST = 300
 
 # Shown as nothing, but not in the Unicode classes for control and format characters.
-BLANKS = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u3164\uffa0\ufe00-\ufe0f"
-                    "\U000e0100-\U000e01ef]")
+BLANKS = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\uffa0"
+                    "\ufe00-\ufe0f\U00016fe4\U0001d159\U000e0100-\U000e01ef]")
 # Cyrillic and Greek letters that look like Latin ones.
 LOOKALIKES = str.maketrans("\u0430\u0435\u043e\u0440\u0441\u0443\u0445\u0456\u0458\u0455\u0501"
                            "\u04bb\u03bf\u03b1\u03bd\u03b9\u0410\u0412\u0415\u041a\u041c\u041d"
@@ -86,10 +86,13 @@ def bare(line):
 
 
 def normalise(line):
-    """One spelling for a line, whatever its markdown, letter case and white space."""
+    """One spelling for a line, whatever its markdown, letter case and white space. One with
+    text struck out starts with ~~: left in place, they would split the words to look for."""
     line = LINK.sub(r"\1", plain(line))
+    struck = "~~" in line
     line = " ".join(re.sub(r"[*_`~]", "", line).casefold().split())
-    return line[m.end():] if (m := MARKER.match(line)) else line
+    line = line[m.end():] if (m := MARKER.match(line)) else line
+    return "~~" + line if struck and line else line
 
 
 def odd_characters(line):
@@ -127,31 +130,37 @@ def level(lines, i):
     return 7 if BOLD.fullmatch(lines[i]) else 8
 
 
-def sentences(lines, most=8):
+LONGEST_SENTENCE = 8  # rows
+
+
+def sentences(lines):
     """Groups of line indexes. A line that starts in lower case goes on from the one before,
     so a sentence that somebody wrapped by hand is read as one."""
     groups = []
     for i, line in enumerate(lines):
         before = lines[i - 1].rstrip() if i and level(lines, i - 1) > 7 else ""
         if (before and before[-1] not in ".!?:;" and re.match(r"\s*[a-z]", line)
-                and len(groups[-1]) < most):
+                and len(groups[-1]) < LONGEST_SENTENCE):
             groups[-1].append(i)
         else:
             groups.append([i])
     return groups
 
 
-def governed(lines, says, titled=False):
+def governed(lines, says, titled=False, lifts=lambda words: False):
     """For each line, the index of the nearest heading or lead-in above it whose text
     satisfies `says`, or None. "- Scanners" under "Not allowed:" is a ban by its heading.
-    With `titled` the first line is a heading, whatever it looks like."""
+    One that satisfies `lifts` ends the reach of those above it. With `titled` the first
+    line is a heading, whatever it looks like."""
+    def ending(text):  # of a long lead-in only the last sentence is about what follows
+        return re.split(r"[.!?] ", normalise(text))[-1]
+
     above, result, last = [], [None] * len(lines), None
     for i, *rest in sentences(lines):
         if not lines[i].strip():
             continue
         depth = 0 if titled and last is None else level(lines, i)
-        # Of a long lead-in only the last sentence is about what follows.
-        words = re.split(r"[.!?] ", normalise(" ".join(lines[at] for at in (i, *rest))))[-1]
+        words = ending(" ".join(lines[at] for at in (i, *rest)))
         while above and above[-1][0] >= depth:
             above.pop()
         # A lead-in with a colon also speaks for plain text, until a new paragraph or the end
@@ -161,10 +170,15 @@ def governed(lines, says, titled=False):
         while ended and above and above[-1][0] == 7.5:
             above.pop()
         for at in (i, *rest):
-            result[at] = next((top for _, top, hit in reversed(above) if hit), None)
+            result[at] = next((top if hit else None for _, top, hit in reversed(above)
+                               if hit is not None), None)
         if depth < 8 or words.endswith(":") or depth == 8 and len(words) <= 80:
             depth = 7.5 if depth == 8 and words.endswith(":") else depth
-            above.append((depth, i, bool(says(words))))
+            above.append((depth, i, True if says(words) else False if lifts(words) else None))
+        elif (rest and says(row := ending(lines[rest[-1]])) and len(row) <= 80
+              and row[-1] not in ".!?"):
+            # Too long for a heading, but its last row is one in lower case: "not allowed".
+            above.append((depth, rest[-1], True))
         last = i
     return result
 

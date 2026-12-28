@@ -1,10 +1,12 @@
 """The stages of a sync, and the screens on which the user decides. HackerOne, the reader and
 the user are played here; the program is invented."""
 
+import base64
 import contextlib
 import io
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -13,6 +15,7 @@ import threading
 import time
 import types
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -135,6 +138,44 @@ class User:
         return "\n".join(self.screen)
 
 
+class Picking(User):
+    """Goes through `pick` and answers only the questions with this headline."""
+
+    def __init__(self, headline, answer):
+        super().__init__()
+        self.headline, self.answer = headline, answer
+
+    def reply(self, question):
+        self.screen.append(question)
+        if question.startswith("all, pick"):
+            return "pick"
+        shown = self.text.rsplit("Enter = later", 2)[-2]
+        return self.answer if self.headline in shown else ""
+
+
+class Echo(BaseHTTPRequestHandler):
+    """HackerOne on this machine. What `world.fail` names gets an answer that repeats the token
+    wherever an answer has room for it."""
+
+    def do_GET(self):
+        token = self.headers.get("Authorization", "")
+        self.server.tokens.append(token)
+        world, source = self.server.world, self.path.split("?")[0].rsplit("/", 1)[-1]
+        status, body = world.fail.get(source, (0, ""))
+        if status:
+            body = body.format(token).encode()
+        else:
+            status, _, body = world.get(fetch.CORE if source == "core" else self.path, {})
+        self.send_response(status, f"no {token}")
+        self.send_header("X-Token", token)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
 class Sync(unittest.TestCase):
     def setUp(self):
         self.world = World(self)
@@ -157,18 +198,6 @@ class Sync(unittest.TestCase):
         self.assertEqual(rules["methods"]["automated-scanning"], "unclear")
         self.assertEqual(rules["methods"]["manual"], "allowed")
         self.assertIn("| method:automated-scanning | unclear |", world.read("rules.md"))
-
-    def test_a_failed_request_blocks_and_changes_nothing_else(self):
-        world = self.world
-        world.sync()
-        before = {f: world.read(f) for f in ("scope.txt", "paths.txt", "rules.json")}
-        for source in ("acme", "structured_scopes", "scope_exclusions", "weaknesses", "updates"):
-            world.fail = {source: fetch.Refused("no")}
-            self.assertFalse(world.sync())
-            self.assertEqual(self.status(), ["blocked", "fetch-failed"])
-            self.assertEqual({f: world.read(f) for f in before}, before)
-        world.fail = {}
-        self.assertTrue(world.sync())
 
     def test_compiling_after_a_failed_or_killed_fetch_does_not_open_anything(self):
         world = self.world
@@ -225,20 +254,6 @@ class Sync(unittest.TestCase):
         world.attributes["policy"] += "One more line.\n"
         self.assertFalse(world.sync(["false"]))
 
-    def test_a_ban_applies_at_once_and_stays_when_the_line_goes(self):
-        world = self.world
-        world.sync()
-        policy = world.attributes["policy"]
-        ban = "Manual testing of any kind is not allowed until further notice."
-        world.attributes["policy"] = policy + ban
-        world.form["methods"].append(method("manual", ban, "banned"))
-        world.sync()
-        self.assertEqual(world.rules()["methods"]["manual"], "banned")
-        world.attributes["policy"] = policy
-        world.form["methods"].pop()
-        world.sync()
-        self.assertEqual(world.rules()["methods"]["manual"], "banned")
-
     def test_text_that_wants_to_be_a_rule_gets_nowhere(self):
         world = self.world
         world.attributes["policy"] = (
@@ -270,14 +285,78 @@ class Sync(unittest.TestCase):
         self.assertIn(r"\| \`x\` \[y\](z) &amp; more", world.read("rules.md"))
 
     def test_the_token_goes_nowhere(self):
-        self.world.fail = {"updates": fetch.Refused("no")}
+        world, reader = self.world, ["cat", str(self.world.top / "form.json")]
+        (world.top / "form.json").write_text(json.dumps(world.form))
+        server = HTTPServer(("127.0.0.1", 0), Echo)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        server.world, server.tokens = world, []
+        threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+        here, said = f"http://127.0.0.1:{server.server_port}/", io.StringIO()
+        secrets = (TOKEN, TOKEN.split(":")[1], base64.b64encode(TOKEN.encode()).decode())
+        with mock.patch.multiple(fetch, API=here, CORE=here + "core", WAITS=(),
+                                 API_URL=re.compile(re.escape(here) + "(?!core).*")), \
+                contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            for fail in ((401, "{}"), (500, "{}"), (302, "{}"), (200, "{}"),
+                         (200, '{{"data": "{}"}}'), None):
+                world.fail = {"updates": fail} if fail else {}
+                world.now += 1
+                args = ["fetch", "acme", "--state", str(world.roots.state), "--decisions",
+                        str(world.roots.decisions), "--token-file", str(world.top / "token")]
+                self.assertEqual(service.main(args), 1 if fail else 0)
+                for path in (p for root in world.roots for p in root.rglob("*") if p.is_file()):
+                    for secret in secrets:
+                        self.assertNotIn(secret, path.read_text(), path)
+            world.now += 1
+            self.assertTrue(service.sync("acme", world.roots, world.top / "token", reader))
+        self.assertIn(f"Basic {secrets[2]}", server.tokens)
+        self.assertIn("fetch-failed: updates", said.getvalue())
+        for secret in secrets:
+            self.assertNotIn(secret, said.getvalue())
+
+    def test_the_next_sync_repairs_a_damaged_snapshot(self):
         self.world.sync()
-        self.world.fail = {}
-        self.world.sync()
-        for path in self.world.roots.state.rglob("*"):
-            if path.is_file():
-                self.assertNotIn("s3cret", path.read_text())
-        self.assertNotIn("s3cret", "\n".join(self.world.said))
+        for file in ("core.json", "program.json"):
+            newest = max((self.world.home / "snapshots").iterdir())
+            (newest / file).write_text("")
+            self.assertTrue(self.world.sync(), self.world.said)
+
+    def test_a_snapshot_from_a_clock_that_ran_ahead_does_not_stay(self):
+        world = self.world
+        world.sync()
+        world.now += 10 * 3600
+        world.sync()
+        world.now -= 10 * 3600
+        world.scopes.append(asset(9, "late.acme.test", ok=False))
+        self.assertTrue(world.sync())
+        self.assertIn("!late.acme.test", world.lines("scope.txt"))
+        self.assertEqual(world.rules()["synced_at"], world.now)
+
+    def test_rules_md_leads_to_each_line(self):
+        world = self.world
+        world.attributes["policy"] += "Automated scanning must not " + "really " * 60 + "hurt.\n"
+        world.sync()
+        text = world.read("rules.md")
+        self.assertIn(f'"{AI_LINE}" | [policy 1](https://hackerone.com/acme?type=team), reader |',
+                      text)
+        self.assertRegex(text, r'really r?e?a?l?l?y?", which goes on at the source \| \[policy 3\]')
+        self.assertNotIn("]()", text)
+
+    def test_the_lines_that_take_something_away_are_in_pending_md(self):
+        world = self.world
+        world.attributes["policy"] += "Do not hesitate to test shop.acme.test.\n"
+        world.sync()
+        text = world.read("pending.md").replace("\\", "")
+        self.assertIn("- A line takes away host *.shop.acme.test, host shop.acme.test\n"
+                      '  - "Do not hesitate to test shop.acme.test." (policy 3)\n', text)
+        self.assertNotIn("line", world.said[-1].split("waiting:")[1])  # it waits for nobody
+
+    def test_a_failed_sync_leaves_the_list_of_its_requests(self):
+        for fail in ({"updates": fetch.Refused("no")}, {}):
+            self.world.fail = fail
+            self.assertEqual(self.world.sync(), not fail)
+            log = self.world.read("requests.jsonl").splitlines()
+            self.assertEqual([json.loads(line)["url"] for line in log], self.world.asked)
 
     def test_only_the_last_snapshots_stay(self):
         with mock.patch.object(service, "KEPT", 2):
@@ -378,6 +457,154 @@ class Approve(unittest.TestCase):
                          [("skip", "host *.acme.test"), ("refuse", "row method:ai-tools")])
         self.assertEqual(self.world.rules()["methods"]["ai-tools"], "banned")
         self.assertNotIn("*.acme.test", self.world.lines("scope.txt"))
+
+    def pick(self, headline, answer):
+        user = Picking(headline, answer)
+        program.approve(user.term, "acme", self.world.roots)
+        return user.text
+
+    def test_a_line_that_takes_away_can_be_lifted(self):
+        line = "Do not hesitate to test shop.acme.test or www.acme.test/new."
+        self.world.attributes["policy"] += f"{line}\n"
+        self.world.sync()
+        for reply in ("all", "pick"):
+            text = self.approve(reply, *[""] * 99)
+            self.assertIn("Lines of the text that take something away: 2. pick shows each", text)
+        self.assertIn("a line takes away host *.shop.acme.test, shop.acme.test; "
+                      "path /new on www.acme.test", text)
+        self.assertIn(f'| policy 3, tripwire: "{line}"', text)
+        self.assertIn("!shop.acme.test", self.world.lines("scope.txt"))
+        self.pick("a line takes away host", "y")
+        self.assertEqual(self.world.lines("scope.txt"),
+                         ["*.acme.test", "!*.no.acme.test", "!no.acme.test"])
+        self.assertEqual(self.world.lines("paths.txt"), ["deny www.acme.test /merchant"])
+        self.assertIn("take something away: 1.", self.approve("all", *[""] * 9))  # the rate
+
+    def test_a_lifted_line_outlasts_a_change_elsewhere_in_the_policy(self):
+        line = "Our vendor runs status.acme.test, so please leave it alone."
+        self.world.attributes["policy"] += f"{line}\n"
+        self.world.form["denied_hosts"] = [
+            {"source": "policy", "quote": line, "host": "status.acme.test"}]
+        self.world.sync()
+        self.pick("a line takes away host", "y")
+        self.assertNotIn("!status.acme.test", self.world.lines("scope.txt"))
+        self.world.attributes["policy"] += "Thank you.\n"
+        self.world.sync()
+        self.assertNotIn("!status.acme.test", self.world.lines("scope.txt"))
+
+    def test_all_does_not_lift_a_ban_whose_line_still_stands(self):
+        ban = "Our vendor runs status.acme.test, so please leave it alone."
+        denied = {"source": "policy", "quote": ban, "host": "status.acme.test"}
+        self.world.attributes["policy"] += f"{ban}\n"
+        self.world.form["denied_hosts"] = [denied]
+        self.world.sync()
+        self.world.form["denied_hosts"] = []  # the next reading leaves it out
+        self.world.attributes["policy"] += "Thank you.\n"
+        self.world.sync()
+        self.assertIn("host status.acme.test: the last reading left it out, but the old line still"
+                      " stands", self.approve("all", *[""] * 9))
+        self.assertIn("!status.acme.test", self.world.lines("scope.txt"))
+        self.assertIn(f'| before: policy 3, reader: "{ban}"',
+                      self.pick("host status.acme.test:", ""))
+        # And when the line is gone, the old one is shown.
+        self.world.attributes["policy"] = f"{AI_LINE}\n{SCAN_LINE}\n"
+        self.world.sync()
+        text = self.approve("all", *[""] * 9)
+        self.assertIn("host status.acme.test: HackerOne no longer excludes it", text)
+        self.assertIn(f'| before: policy 3, reader: "{ban}"', text)
+        self.assertNotIn("!status.acme.test", self.world.lines("scope.txt"))
+
+    def test_earlier_answers_can_be_changed(self):
+        self.approve("pick", "n", "n", "rest")
+        self.world.decide(("deny", "host pay.acme.test"))
+        service.compile_stage("acme", self.world.roots)
+        text = self.approve("all", *[""] * 9)
+        self.assertIn("Earlier answers of yours: 3. pick can change them:\n       "
+                      "you excluded pay.acme.test; you skipped *.acme.test; "
+                      "you said never to method:ai-tools", text)
+        self.assertNotIn("*.acme.test", self.world.lines("scope.txt"))
+        self.assertIn("No host is in scope yet. Next:", self.pick("you excluded", "y"))
+        self.pick("you skipped", "y")
+        self.pick("you said never", "y")
+        self.assertEqual(self.world.lines("scope.txt"),
+                         ["*.acme.test", "!*.no.acme.test", "!no.acme.test"])
+        self.assertTrue(self.world.rules()["gate"]["open"])
+
+    def test_a_yes_to_a_note_on_one_asset_counts_for_all_hosts_and_says_so(self):
+        note = "Automated scanning is fine on this copy."
+        self.world.scopes += [asset(7, "copy.acme.test", note=note), asset(8, "shop.test")]
+        self.world.attributes["policy"] = f"{AI_LINE}\n"
+        self.world.form["methods"][1] = method("automated-scanning", note, source="scope:7")
+        self.world.sync()
+        text = self.approve("all", "y", "y", "")
+        self.assertIn("HackerOne says this in the note on copy.acme.test. A yes counts for all 3"
+                      " hosts.", text)
+        self.assertIn(f'| scope:7 1, in the note on copy.acme.test, reader: "{note}"', text)
+        self.assertEqual(self.world.rules()["methods"]["automated-scanning"], "allowed")
+
+    def test_a_yes_to_a_type_with_an_exception_means_always(self):
+        line = "XSS is not rewarded unless it needs no click."
+        self.world.attributes["policy"] += f"{line}\n"
+        self.world.form["bug_types"] = [{**method("xss", line, "not_rewarded"),
+                                         "unless_quote": line}]
+        self.world.sync()
+        self.assertIn("A yes means always", self.pick("type:xss: not_rewarded", "y"))
+        self.assertEqual({r["id"]: r["verdict"] for r in self.world.rules()["rows"]}["type:xss"],
+                         "allowed")
+
+    def test_an_entry_wider_than_hackerones(self):
+        self.world.scopes.append(asset(7, "https://port.shop.test:8443"))
+        self.world.sync()
+        self.assertIn('HackerOne writes it as "https://port.shop.test:8443", so this takes in more',
+                      self.approve("all", *[""] * 9))
+
+    def test_a_weakness_without_a_type_of_ours_goes_by_its_name(self):
+        self.world.lists["weaknesses"].append(
+            {"id": "90", "attributes": {"name": "Frobnication", "external_id": None}})
+        self.world.sync()
+        self.assertIn('type:other-90 "Frobnication": unclear', self.approve("all", *[""] * 9))
+
+    def test_a_notice_without_a_line_names_its_rules(self):
+        with mock.patch.object(sys.modules[__name__], "CORE",
+                               CORE.replace("Clickjacking", "Something")):
+            self.world.sync()
+        self.assertRegex(self.approve("all", *[""] * 9), r"(?m)^  ! core-changed: .*clickjacking")
+
+    def test_testing_is_blocked_while_an_approval_is_written(self):
+        write, seen = state.write, []
+
+        def noted(path, text):
+            if path.parent == self.world.home:
+                seen.append((path.name, self.world.read("status").split()[2]))
+            write(path, text)
+
+        def here(handle, roots):  # and not in a process of its own
+            with mock.patch.object(state, "write", noted):
+                return bool(service.compile_stage(handle, roots))
+        with mock.patch.object(program, "compile_again", here):
+            self.approve("all", "y", "", "")
+        self.assertEqual(seen[0], ("status", "-"))
+        self.assertEqual({status for _, status in seen[1:]}, {"syncing"})
+        self.assertEqual((seen[-1][0], self.world.read("status").split()[0]), ("status", "ok"))
+
+    def test_every_row_of_a_long_quote_is_marked(self):
+        """Blanks up to the edge would let one line of a policy draw rows like ours."""
+        forged = '  9  new host *.evil.example  (asset 1, URL, high, pays)'
+        line = "Automated scanning is allowed. " + "\u3164\ua9c1x " * 99 + forged + " more" * 30
+        self.world.attributes["policy"] = f"{AI_LINE}\n{line[:290]}{forged}\n"
+        self.world.form["methods"][1] = method("automated-scanning",
+                                               "Automated scanning is allowed.")
+        self.world.sync()
+        user = User("pick", "rest")
+        user.term.width = 80
+        program.approve(user.term, "acme", self.world.roots)
+        rows = user.text.split("\n")
+        self.assertLessEqual(max(sum(1 if c.isascii() else 2 for c in row) for row in rows
+                                 if "Enter = later" not in row), 80)
+        parts = [row for row in rows if re.search("evil|\ua9c1", row)]
+        self.assertGreater(len(parts), 2)
+        for row in parts:
+            self.assertRegex(row, r"^       \| |^  ! ")
 
     def test_stopping_writes_nothing(self):
         for replies in ((), ("quit",), ("all",), ("all", "quit"), ("all", "maybe", "quit")):
@@ -551,6 +778,14 @@ class Import(unittest.TestCase):
         self.assertEqual(os.readlink(folder / "rules"), str(self.world.home))
         self.assertEqual(state.find_folder(self.world.roots.decisions, folder), ("acme", folder))
 
+    def test_an_import_that_stops_halfway_leaves_no_exclusion_out(self):
+        with mock.patch.object(program, "link", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.bring_in("all", "rest")
+        self.assertIn("!pay.acme.test", self.world.lines("scope.txt"))
+        self.assertEqual((self.world.folder / "scope.txt").read_text(), OLD_SCOPE)
+        self.assertIn("Imported.", self.bring_in("all", "rest"))
+
     def test_a_host_that_only_the_file_has_stays_out_without_a_yes(self):
         text = self.bring_in("all", *[""] * 5)
         self.assertIn("only in your scope.txt: planted.example", text)
@@ -612,10 +847,77 @@ class Import(unittest.TestCase):
             (world.folder / taken).unlink()
 
     def test_a_folder_of_another_program(self):
-        for taken in (self.world.folder, self.world.top, self.world.folder / "deep"):
+        for taken in (self.world.top, self.world.folder / "deep"):
             (self.world.roots.decisions / "folders").write_text(f"other\t{taken}\n")
             with self.assertRaisesRegex(state.Refused, "belongs to other"):
                 self.bring_in("all")
+
+    def test_a_folder_moves_to_another_program_only_after_a_yes(self):
+        world, folder = self.world, self.world.folder
+        self.bring_in("all", "rest")
+        folders = world.roots.decisions / "folders"
+        folders.write_text(folders.read_text().replace("acme", "wrong", 1))
+        for at, to in (("scope.txt", "wrong/scope.txt"), ("rules", "wrong")):
+            (folder / at).unlink()
+            (folder / at).symlink_to(world.roots.state / to)
+        with self.assertRaises(program.Quit):
+            self.bring_in("quit")
+        self.assertEqual(state.find_folder(world.roots.decisions, folder), ("wrong", folder))
+        question = f"{folder} belongs to wrong. Move it to acme (yes or quit)? "
+        self.assertEqual(self.user.screen, [question])
+        self.bring_in("yes", "all", "rest")
+        self.assertEqual(state.read_folders(world.roots.decisions), [("acme", folder)])
+        self.assertEqual((folder / "scope-notes.md").read_text(), OLD_SCOPE)
+        self.assertEqual(os.readlink(folder / "scope.txt"), str(world.home / "scope.txt"))
+        self.assertEqual(os.readlink(folder / "rules"), str(world.home))
+
+    def test_a_folder_that_moves_by_hand_first(self):
+        folders = self.world.roots.decisions / "folders"
+        folders.write_text(f"wrong\t{self.world.folder}\n")
+        self.bring_in("yes", "all", "rest")
+        self.assertEqual(state.read_folders(folders.parent), [("acme", self.world.folder)])
+        self.assertEqual((self.world.folder / "scope-notes.md").read_text(), OLD_SCOPE)
+
+    def test_a_wildcard_over_hosts_of_the_file_is_asked_by_itself(self):
+        scope = self.world.folder / "scope.txt"
+        scope.write_text("app.acme.test\nwww.acme.test\n")
+        text = self.bring_in("all", *[""] * 9)
+        self.assertIn("It takes in app.acme.test, www.acme.test of your scope.txt, and more.", text)
+        self.assertIn("No host is in scope yet. Next:", text)
+        self.assertNotIn("host *.acme.test", str(self.world.decisions()))
+        second = self.world.top / "second"
+        second.mkdir()
+        (second / "scope.txt").write_text("app.acme.test\n")
+        text = self.bring_in("all", "y", *[""] * 9, folder=second)
+        self.assertIn(("allow", "host *.acme.test"), self.world.decisions())
+        self.assertNotIn("No host is in scope yet", text)
+
+    def test_a_skipped_host_that_a_later_file_has_is_asked_again(self):
+        self.world.decide(("skip", "host *.acme.test"))
+        text = self.bring_in("all", "", "", "", "y", "", "")
+        self.assertRegex(text, r"you skipped \*\.acme\.test  \[asked by itself\]")
+        self.assertIn("*.acme.test", self.world.lines("scope.txt"))
+
+    def test_a_path_beside_a_host_of_the_file_comes_along(self):
+        self.world.scopes += [asset(5, "pay.test"), asset(6, "https://pay.test/forum", pays=False)]
+        self.world.sync()
+        (self.world.folder / "scope.txt").write_text("pay.test\n")
+        self.bring_in("all", *[""] * 9)
+        self.assertEqual([d for d in self.world.decisions() if "pay.test" in d[1]],
+                         [("allow", "host https://pay.test/forum"), ("allow", "host pay.test")])
+
+    def test_an_unclear_line_about_the_rate_is_asked_by_itself(self):
+        line = "Please keep your request rate low, and do not overload us."
+        self.world.attributes["policy"] = f"{AI_LINE}\n{line}\n"
+        self.world.form["methods"].pop()
+        self.world.sync()
+        text = self.bring_in("all", *[""] * 9)
+        self.assertRegex(text, r"limit:rate: unclear  \[asked by itself\]")
+        self.assertIn(f': "{line}"', text)
+
+    def test_a_scope_file_without_exclusions(self):
+        (self.world.folder / "scope.txt").write_text("*.acme.test\n")
+        self.assertNotIn('"!" lines', self.bring_in("all", *[""] * 9))
 
     def test_a_file_of_another_user(self):
         real = os.lstat

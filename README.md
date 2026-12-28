@@ -42,6 +42,9 @@ Tracked files are copied there too, `scope.txt` and `program.md` among them.
 Keep passwords out of them, and on a shared machine remember that a private
 program's scope can be read from the store.
 
+On a machine with the scope service, HackerOne programs do not need step 1 for
+`scope.txt`: see [Rules from HackerOne](#rules-from-hackerone-optional).
+
 ## What is in the dev shell
 
 | | |
@@ -92,7 +95,20 @@ Each agent's model is the `model:` line in `.claude/agents/`.
 
 `.claude/hooks/scope-guard` blocks Burp and ZAP calls, and the URLs, hosts and IP
 ranges given to testing tools, that aim outside `scope.txt`, and any command,
-fetch or browser call that names a `!` host.
+fetch or browser call that names a `!` host. A URL with a path in `scope.txt`, such as
+`https://app.example.com/api`, allows that host only at that path and below it.
+
+`.claude/hooks/path-guard` does the same for paths to stay away from. List them in a file
+`paths.txt`, one on a line:
+
+    deny app.example.com /merchant
+    unclear app.example.com /beta
+
+`unclear` is for a path where the program's words can be read two ways. Both are blocked,
+with all that lies below them and in every spelling that a server could read that way
+(`%2e`, `..`, `//`, letter case). `nuclei`, `katana` and `arjun` are refused on such a
+host, because they pick their own paths. The file can only take away, never allow. It is
+optional, and the template does not have it.
 
 `.claude/hooks/traffic-guard` enforces `rate-limit.txt` on scanners, allows one
 scanner at a time, checks `-l` target lists against `scope.txt`, blocks unpaced
@@ -118,11 +134,97 @@ What they do not do:
 - Names are not resolved, so a hostname pointing into an excluded IP range is not
   caught.
 - If a program bans automated scanning, move the scanner entries in
-  `.claude/settings.json` from `ask` to `deny`, and add `Bash(httpx *)` there.
+  `.claude/settings.json` from `ask` to `deny`, and add `Bash(httpx *)` there. In an
+  imported folder (next section) the guards see to that.
 
-Test them with `bash .claude/hooks/test-guards.sh`, or `nix flake check`. OpenCode
-runs them through a plugin (below). Other agents that do not run Claude Code hooks
-are unguarded: do not send live traffic from them.
+`nix flake check` runs all tests. One by one:
+
+```bash
+bash .claude/hooks/test-guards.sh
+python3 -I .claude/hooks/test-path-guard.py
+python3 -I tools/bounty_scope/tests/run.py
+```
+
+OpenCode runs the guards through a plugin (below). Other agents that do not run Claude
+Code hooks are unguarded: do not send live traffic from them.
+
+## Rules from HackerOne (optional)
+
+By hand, you copy a program's scope and rules into its folder and keep them current. The
+scope service does that for you: it fetches the program from HackerOne and turns it into
+rules, and the guards read those instead of the files in the folder. The service is a
+NixOS module,
+[`bounty-scope.nix`](https://github.com/FrameAutomata/nix-config/blob/main/modules/workstation/bounty-scope.nix),
+and the README there says how to install it. Without it, skip this section: everything
+else works as described.
+
+### Import a program
+
+```bash
+sync-program <handle>
+sudo /run/current-system/sw/bin/program-rules import <handle> ~/bug-bounty/<program>
+```
+
+`<handle>` is the program's name in its HackerOne address. The first command asks
+HackerOne only, never the program's own hosts. The second shows what it found, with the
+line behind each rule. Then `all` accepts what is clear and asks one by one about the
+rest, `pick` asks about everything, and `quit` writes nothing. Compare the list with the
+program's page on HackerOne before you accept it.
+
+- **AI tools** are always a question of their own, because silence is no permission.
+  Until you say yes, nothing can be sent. The question comes back only when the lines
+  about it change.
+- **Hosts.** `all` takes over the hosts that both HackerOne and your `scope.txt` have.
+  One that only HackerOne has is skipped: say yes to it under `pick`. One that only your
+  file has is left out, unless you say that it is your own machine. Your `!` lines all
+  stay.
+- **A new folder** with an empty `scope.txt` has no host after the import. Run
+  `program-rules approve` next (below) to let them in.
+- `scope.txt` becomes a link to the new rules, and `rules` a link to all of them. Your
+  old file is kept as `scope-notes.md`. From then on, do not edit `scope.txt`.
+- `program.md` and `rate-limit.txt` stay yours. If the policy names a lower rate than
+  yours, the lower one counts. If it asks for a header, testing waits until `program.md`
+  has it.
+
+| In `rules/` | Holds |
+|---|---|
+| `rules.md` | Each bug type and method: allowed, not rewarded, unclear or banned, with the line and its link |
+| `pending.md` | What waits for your answer |
+| `scope.txt`, `paths.txt`, `repos.txt` | Hosts, paths and source code, in and out |
+| `other-assets.md` | What no guard can check, such as mobile apps |
+
+"Not rewarded" means that a report earns nothing, so the agent drops the lead. "Unclear"
+means no until you answer.
+
+### From day to day
+
+- Claude Code syncs by itself when a session starts in an imported folder. Data older
+  than 24 hours, or a failed sync, stops all testing there until `sync-program <handle>`
+  works again.
+- A new restriction holds at once. New hosts, paths and permissions wait for you, and so
+  do restrictions that went away. The first command shows them, the second lets you
+  decide:
+
+  ```bash
+  program-rules show <handle>
+  sudo /run/current-system/sw/bin/program-rules approve <handle>
+  ```
+
+- Burp and the browsers read the exclusions when they start. After a new one they stay
+  blocked until you restart them, and the message says how.
+- Before the agent follows a lead, it runs `check-scope <url or repo> <bug type>
+  <method>`. The answer is yes, no or ask, with the rule behind it. It only explains: the
+  guards decide, and a yes does not get past them.
+- Work in the imported folder itself. A copy of it is blocked.
+
+### What it cannot do
+
+- Bug types, social engineering and the rules for test accounts are checked by
+  `check-scope` only. No guard can see which bug a request is looking for.
+- The policy is read by a model, and searched for telling words. A ban that both miss
+  goes unnoticed, so read the policy once yourself.
+- Some programs also take reports on assets that they do not list. No such host is ever
+  added by itself.
 
 ## OpenCode, with free models
 

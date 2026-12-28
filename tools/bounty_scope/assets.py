@@ -8,6 +8,8 @@ Nothing here fetches or writes.
 
 import functools
 import ipaddress
+import itertools
+import math
 import re
 import unicodedata
 from collections import Counter, namedtuple
@@ -19,7 +21,6 @@ HOST_TYPES = {"URL", "DOMAIN", "WILDCARD", "IP_ADDRESS", "CIDR", "OTHER"}
 NAME_TYPES = {"APPLE_STORE_APP_ID", "TESTFLIGHT", "OTHER_IPA", "GOOGLE_PLAY_APP_ID",
               "OTHER_APK", "WINDOWS_APP_STORE_APP_ID", "DOWNLOADABLE_EXECUTABLES",
               "HARDWARE", "SMART_CONTRACT"}
-OTHER_TYPES = {"SOURCE_CODE", "API", "AI_MODEL", "AWS_CLOUD_CONFIG", "AZURE_CLOUD_CONFIG"}
 SEVERITIES = {"none", "low", "medium", "high", "critical"}
 CODE_HOSTS = {"github.com", "gitlab.com", "bitbucket.org", "codeberg.org"}
 ANY_CASE = {"github.com", "gitlab.com"}
@@ -52,6 +53,13 @@ IP_RANGE = re.compile(r"(?<![\w.-])((?:[0-9]{1,3}\.){3})([0-9]{1,3})\s*[-\u2013]
                       r"((?:[0-9]{1,3}\.){3})?([0-9]{1,3})(?![\w.])")
 # {id}, <id>, [id] and /:id
 FILL_IN = re.compile(r"\{[\w -]*\}|<[\w -]*>|\[[\w -]*\]|(?<=/):\w+(?=/|\Z)")
+# {a,b} and (a|b), where one word stands for several names. An option that is a whole host
+# needs no spelling out.
+OPTION = r"(?:\.?[\w*/-]+\.?|)"
+CHOICE = re.compile(rf"\{{({OPTION}(?:, ?{OPTION})+)\}}|\(({OPTION}(?:\|{OPTION})+)\)")
+WORD = re.compile(rf"(?:{CHOICE.pattern}|\S)+")
+MOST_NAMES = 64  # that one word is spelled out to
+LEADING_DOT = re.compile(r"(?<![^\s,;|(\[\"'`<])\.(?=[\w*-]+\.[\w*-])")
 
 Asset = namedtuple("Asset", "id type identifier instruction allowed pays severity")
 
@@ -155,6 +163,17 @@ def host_of(entry):
     return entry.removeprefix("https://").split("/")[0] if entry.startswith("https://") else entry
 
 
+def path_of(entry):
+    return entry.removeprefix("https://").partition("/")[2] if entry.startswith("https://") else ""
+
+
+def holds(entry, host, path):
+    """Whether an entry in scope takes in this address. Of its path only whole parts count."""
+    ours, theirs = list(filter(None, path_of(entry).split("/"))), path.split("/")
+    return (covers(host_of(entry), host) and len(ours) <= len(theirs)
+            and all(map(fnmatchcase, theirs, ours)))
+
+
 # --- paths and repos ------------------------------------------------------------------
 
 def denied_path(path):
@@ -217,36 +236,49 @@ def why_not(identifier, why="unparsed"):
 
 
 def allowed_entry(piece):
-    """The entry for one identifier in scope, and codes for what the entry leaves unsaid."""
+    """The entry for one identifier in scope, and whether that takes in more than was written."""
     if re.fullmatch(r"[0-9.]+/[0-9]+", piece):
-        return allowed_host(piece), []
+        return allowed_host(piece), False
     m = ADDRESS.fullmatch(piece)
     if not m or (m[1] or "https").lower() not in ("http", "https", "ws", "wss"):
         raise Odd("unparsed")
-    host, unsaid = allowed_host(m[2]), ["port-dropped"] if m[3] else []
+    host = allowed_host(m[2])
     path, query = re.fullmatch(r"([^?#]*)(.*)", FILL_IN.sub("*", m[4] or "")).groups()
     if path in ("", "/", "/*") and not query:
-        return host, unsaid
+        return host, bool(m[3])
     path = path.removesuffix("/")
     if ("*" in host or not re.fullmatch(PATH, path) or not path.strip("/*")
             or re.search(r"[^/]\*|\*[^/]", path)):
         raise Odd("unparsed")
-    return f"https://{host}{path}", unsaid + (["query-dropped"] if query else [])
+    return f"https://{host}{path}", bool(m[3] or query)
+
+
+def spelled_out(m):
+    """Every name that a WORD stands for."""
+    options, at = [], 0
+    for choice in CHOICE.finditer(m[0]):
+        before = m[0][at:choice.start()]
+        if re.search(r"\.[\w*-]*\w\Z", before):  # the end of a host, not a part of a name
+            return m[0]
+        options += [[before], re.split(r", ?|\|", choice[1] or choice[2])]
+        at = choice.end()
+    if math.prod(map(len, options)) > MOST_NAMES:
+        return m[0]
+    return " ".join(map("".join, itertools.product(*options, [m[0][at:]])))
 
 
 def plain(text):
-    """Untrusted text with invisible characters gone, look-alikes folded and a `*` for
-    every {placeholder}."""
+    """Untrusted text for mentions(): invisible characters gone, look-alikes folded, lists in
+    a name spelled out, a `*` for every {placeholder} and before a leading dot."""
     text = unicodedata.normalize("NFKC", text).replace("\u3002", ".")
     text = "".join("" if unicodedata.category(c) == "Cf" else c if c.isprintable() else " "
                    for c in text)
-    return FILL_IN.sub("*", as_url(text))
+    return LEADING_DOT.sub("*.", FILL_IN.sub("*", WORD.sub(spelled_out, as_url(text))))
 
 
-def mentions(text, wider=None):
-    """Every address in a plain text as (scheme, host, path), and the text without them. The
-    list `wider` gets (code, host) where that takes in more than was written."""
-    found, wider = [], [] if wider is None else wider
+def mentions(text):
+    """Every address in a plain text as (scheme, host, path), and the text without them."""
+    found = []
 
     def ip_range(m):
         ends = [ipaddress.ip_address(a) for a in (m[1] + m[2], (m[3] or m[1]) + m[4])]
@@ -255,7 +287,7 @@ def mentions(text, wider=None):
         return " "
 
     def address(m):
-        scheme, host, port, path = m[1], m[2], m[3], m[4] or ""
+        scheme, host, path = m[1], m[2], m[4] or ""
         if not scheme and network(host + path):
             host, path = host + path, ""
         host = denied_host(host)
@@ -263,10 +295,6 @@ def mentions(text, wider=None):
             return m[0]
         path = re.sub(r"(?<=[^./])[.,:;!]+\Z", "", path)  # the end of a sentence
         found.append((scheme, host, denied_path(path)))
-        if port:
-            wider.append(("port-dropped", host))
-        if path.strip("/*") and not found[-1][2]:
-            wider.append(("path-widened", host))
         return " "
 
     try:
@@ -282,17 +310,14 @@ class Found(dict):
     """The lists under construction."""
 
     def __init__(self):
-        super().__init__((k, []) for k in ("hosts", "denied", "paths", "repos", "other", "notes"))
+        super().__init__((k, []) for k in ("hosts", "denied", "paths", "repos", "other"))
 
     def add(self, key, asset, **item):
         self[key].append({"asset": asset, **item})
 
-    def note(self, code, asset, entry=""):
-        self.add("notes", asset, code=code, entry=entry)
-
-    def repo(self, asset, repo):
+    def repo(self, asset, repo, listed=None):
         self["repos"].append({"repo": repo, "asset": asset.id, "in": asset.allowed,
-                              "pays": asset.allowed and asset.pays})
+                              "pays": asset.allowed and asset.pays, "listed": listed})
 
     def other(self, asset, why):
         self["other"].append({"identifier": shown(asset.identifier), "type": asset.type,
@@ -305,13 +330,14 @@ def names_in(found):
 
 
 def allow(asset, found):
-    """What the identifier of one asset in scope gives: every piece of it, or nothing."""
+    """What the identifier of one asset in scope gives: every piece of it, or nothing. An entry
+    wider than the identifier has that in `listed`, for the user to see."""
     if asset.type != "SOURCE_CODE" and asset.type not in HOST_TYPES:
         return found.other(asset, "type")
     text = as_url(asset.identifier.strip())
     pieces = [p for p in re.split(r"[ ,;]+", text) if p]
     is_code = asset.type == "SOURCE_CODE"
-    entries, repos, notes = [], [], []
+    entries, repos = [], []
     try:
         if not pieces or not text.isascii() or not text.isprintable():
             raise Odd("unparsed")
@@ -321,66 +347,51 @@ def allow(asset, found):
                           else (None, False))
             if repo:
                 allowed_host(m[2])  # raises Odd
-                repos.append(repo)
-                notes += [("repo-subpath", repo)] if part else []
+                repos.append((repo, bool(part or m[3])))
             elif is_code:
                 raise Odd("unparsed")
             else:
-                entry, unsaid = allowed_entry(piece)
-                entries.append(entry)
-                notes += [(code, entry) for code in unsaid]
+                entries.append(allowed_entry(piece))
     except Odd as odd:
         return found.other(asset, why_not(asset.identifier, odd.args[0]))
-    for entry in entries:
+    for entry, wider in entries:
         found.add("hosts", asset.id, entry=entry, type=asset.type, pays=asset.pays,
-                  max_severity=asset.severity)
-    for repo in repos:
-        found.repo(asset, repo)
-    for code, entry in notes:
-        found.note(code, asset.id, entry)
+                  max_severity=asset.severity, listed=shown(asset.identifier) if wider else None)
+    for repo, wider in repos:
+        found.repo(asset, repo, shown(asset.identifier) if wider else None)
 
 
 def deny(asset, found):
     """What the identifier of one asset out of scope takes away: whatever can be read."""
-    is_code, wider = asset.type == "SOURCE_CODE", []
-    names, rest = mentions(plain(asset.identifier), wider)
+    is_code = asset.type == "SOURCE_CODE"
+    names, rest = mentions(plain(asset.identifier))
     if asset.type in NAME_TYPES:
         names = [n for n in names if n[0]]  # com.acme.app is a host only behind https://
     for _, host, path in names:
-        repo, part = repo_of(host, path) if is_code or is_repo(host, path) else (None, False)
+        repo = repo_of(host, path)[0] if is_code or is_repo(host, path) else None
         if repo:
             found.repo(asset, repo)
-        if part:
-            wider.append(("repo-subpath", repo))
         if path and not (repo and is_code):  # repo_paths adds the paths of those
             found.add("paths", asset.id, verb="deny", host=host, path=path)
         elif not path:
             found.add("denied", asset.id, entry=host, why="table")
-    for code, entry in wider:
-        found.note(code, asset.id, entry)
     if not names or re.search(r"\w", rest):  # words are left that a person has to read
         found.other(asset, "type" if asset.type in NAME_TYPES else
                     "prose" if names else why_not(asset.identifier))
 
 
 def read_instruction(asset, found):
-    """What an instruction names: repos and, in a denied row, hosts."""
+    """The repos and hosts that the instruction of an asset out of scope takes away: none that
+    is an asset in scope itself. rules.py reads the instructions of those in scope."""
     ours, repos = names_in(found), {r["repo"] for r in found["repos"] if r["in"]}
     for _, host, path in mentions(plain(asset.instruction))[0]:
         repo = repo_of(host, path, organisation=False)[0] if is_repo(host, path) else None
-        if repo and asset.allowed:
-            found.note("exact-asset-named" if repo in repos else "repo-in-instruction",
-                       asset.id, repo)
-        elif asset.allowed:
-            pass  # rules.py reads the text of assets in scope
-        elif repo in repos or host in ours:
-            found.note("exact-asset-named", asset.id, repo if repo in repos else host)
-        elif repo:
+        if repo in repos or host in ours:
+            continue
+        if repo:
             found.repo(asset, repo)
         elif any(covers(entry, host) for entry in ours):
             found.add("denied", asset.id, entry=host, why="instruction")
-        else:
-            found.note("host-in-instruction", asset.id, host)
 
 
 def widen(found):
@@ -428,23 +439,17 @@ def unique(items, key, rank):
 
 def generate(rows):
     """The hosts, paths and repos in the rows of `structured_scopes`. Whatever cannot become
-    one of those is in `other` or `notes`: no row goes missing."""
+    one of those is in `other`. `covered` says that an exclusion keeps an entry blocked."""
     if not isinstance(rows, list):
         raise BadRow("the scope table is no list")
     table, found = [read(row) for row in rows], Found()
     for asset in table:
         if asset.allowed:
             allow(asset, found)
-    whole = {h["entry"] for h in found["hosts"]}
-    for host in list(found["hosts"]):
-        if host["entry"].startswith("https://") and host_of(host["entry"]) in whole:
-            found["hosts"].remove(host)
-            found.note("path-in-whole-host", host["asset"], host["entry"])
     for asset in table:
         if not asset.allowed:
             deny(asset, found)
-    for asset in table:
-        read_instruction(asset, found)
+            read_instruction(asset, found)
     widen(found)
     repo_paths(found)
 
@@ -457,18 +462,9 @@ def generate(rows):
 
     out = [r["repo"] for r in found["repos"] if not r["in"]]
     for host in found["hosts"]:
-        if excluded(host["entry"], found):
-            found.note("covered-by-exclusion", host["asset"], host["entry"])
+        host["covered"] = excluded(host["entry"], found)
     for repo in found["repos"]:
-        if repo["in"] and any(fnmatchcase(repo["repo"], pattern) for pattern in out):
-            found.note("covered-by-exclusion", repo["asset"], repo["repo"])
-    seen = {item["asset"] for items in found.values() for item in items}
-    for asset in table:
-        if asset.type not in HOST_TYPES | NAME_TYPES | OTHER_TYPES:
-            found.note("unknown-type", asset.id, asset.type)
-        if asset.id not in seen:
-            found.note("listed-twice", asset.id)
-    found["notes"] = unique(found["notes"], ["code", "asset", "entry"], lambda x: 0)
+        repo["covered"] = repo["in"] and any(fnmatchcase(repo["repo"], p) for p in out)
     return {**found, "counts": dict(sorted(Counter(asset.type for asset in table).items()))}
 
 

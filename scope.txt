@@ -1,7 +1,8 @@
 # One entry per line, copied from the program's scope table.
 #   example.com                    that host only
 #   *.example.com                  any subdomain, not example.com itself
-#   https://app.example.com/api    URLs work too; only the host is used
+#   https://app.example.com/api    that host, and there only /api and what is
+#                                  below it
 #   203.0.113.0/24                 an IPv4 range (IPv6 ranges are refused:
 #                                  list those addresses one per line)
 #   !admin.example.com             out of scope; wins over every other line

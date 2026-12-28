@@ -3,9 +3,11 @@
 The stricter source always wins. Nothing here allows a host, a path or a repo, and an
 `allowed` that a line gives is a proposal: state.py holds it back until the user agrees.
 The reader's rows are believed only as far as the line they quote. Keywords ("tripwires")
-catch what the reader leaves out, so text that misleads it can only make a row stricter.
+catch what the reader leaves out, so text that misleads it can only make a method stricter.
+A bug type that it calls wanted may at worst turn out not to be rewarded.
 """
 
+import functools
 import hashlib
 import json
 import math
@@ -13,13 +15,14 @@ import re
 from pathlib import Path
 
 from bounty_scope import assets
-from bounty_scope.text import (LONGEST, bare, clean, governed, normalise, plain, sentences,
-                               split, visible, warnings)
+from bounty_scope.text import (LONGEST, LONGEST_SENTENCE, bare, clean, governed, level,
+                               normalise, plain, sentences, split, visible, warnings)
 
 STRICTEST = ("banned", "unclear", "not_rewarded", "allowed")
 # HackerOne's own words and what the program excludes. A permission does not come from there.
 NEVER_PERMITS = {"core", "standard", "exclusion"}
-MOST_DENIES = 5000
+MOST_DENIES = 5000  # hosts and paths that the text names, counted by line
+MOST_PATHS = 50_000  # the same paths, each counted on every host it is for
 
 NOT = r"(?:do|does|did|is|are|was|can|could|should|would|must|may|might|will|wo|ca) ?n[o']t"
 # With the subject on the same line, enough to ask the user.
@@ -36,6 +39,8 @@ EXCLUDES = re.compile(
     r"rewarded|authori[sz]ed|interested)|no (?:bounty|reward|testing)|out[- ]of[- ]scope|"
     r"off[- ]limits|exclu\w+|ineligible|unacceptable|prohibit\w*|forbid\w*|ban(?:s|ned)|avoid\w*|"
     r"refrain\w*|disallow\w*|remov(?:ed|ing)|retired|no longer|non-?(?:qualifying|eligible))\b")
+# How a heading starts that takes its part out of an exclusion above it.
+IN_SCOPE = re.compile(r"in[- ]scope\b")
 EXCEPTS = re.compile(
     r"\b(?:unless|except(?:ion|ions|ing)?|without|other than|only (?:if|when)|"
     r"(?:no|non|low)[- ](?:\w+ )?(?:sensitive|impact|security)|demonstrat\w+)\b")
@@ -83,14 +88,16 @@ def sources(snapshot):
     page = f"https://hackerone.com/{program['handle']}"
     found = []
 
-    def add(name, link, *texts):
+    def add(name, link, *texts, **more):
         lines = [line for text in texts for line in split(text)]
         if any(line.strip() for line in lines):
-            found.append({"id": name, "link": link, "lines": lines})
+            found.append({"id": name, "link": link, "lines": lines, **more})
 
     def each(kind, rows, link, *keys):
         for row in sorted(rows, key=lambda r: (len(str(r["id"])), str(r["id"]))):
-            add(name_of(kind, row), link, *(row["attributes"].get(key) for key in keys))
+            about = row["attributes"]
+            more = {"note_on": assets.shown(about["asset_identifier"])} if kind == "scope" else {}
+            add(name_of(kind, row), link, *(about.get(key) for key in keys), **more)
 
     for name in ("policy", "introduction", "credential_instructions"):
         add(name, f"{page}?type=team", program.get(name))
@@ -143,7 +150,9 @@ class Words:
         for name in names:
             if name in self.cwe or name in self.vocab["types"]:
                 return self.cwe.get(name, name)
-        for name in names:
+        spaced = [name.replace("-", " ") for name in names]
+        # "Rate limiting" stands for issues with it.
+        for name in (*names, *spaced, *(f"{name} issues" for name in spaced)):
             if len(found := self.types(name)) == 1:
                 return found[0]
         return None
@@ -177,16 +186,29 @@ class Book:
     def __init__(self, texts):
         self.texts = {s["id"]: s for s in texts}
         self.warned = {s["id"]: warnings(s["lines"]) for s in texts if s["id"] != "core"}
-        self.above = {s["id"]: governed(s["lines"], EXCLUDES.search, s["id"].startswith("update:"))
-                      for s in texts}
+        self.above = {s["id"]: governed(s["lines"], EXCLUDES.search, s["id"].startswith("update:"),
+                                        lambda words: IN_SCOPE.match(words)
+                                        and not RESTRICTS.search(words)) for s in texts}
+        self.groups = {s["id"]: {i + 1: [j + 1 for j in group] for group in sentences(s["lines"])
+                                 for i in group} for s in texts}
         self.found, self.notices = {}, {}
 
     def line(self, source, n):
         return self.texts[source]["lines"][n - 1] if n else ""
 
     def quote(self, source, n):
+        """The line, and in `note_on` the asset when it stands in the note on one."""
+        text = self.texts.get(source, {})
+        more = {"note_on": text["note_on"]} if "note_on" in text else {}
         return {"source": source, "line": n, "quote": clean(self.line(source, n)),
-                "link": self.texts.get(source, {}).get("link", "")}
+                "link": text.get("link", ""), **more}
+
+    def sha(self, source, n):
+        """Stands for a line with all that decides what it says: its source, the heading above
+        it and the rows of its sentence. An answer to the line lapses when any of it changes."""
+        rows = (self.heading(source, n), *self.groups[source][n])
+        text = "\n".join([source, *(normalise(self.line(source, row)) for row in rows)])
+        return hashlib.sha256(text.encode()).hexdigest()
 
     def heading(self, source, n):
         """The line above that rules this one out, or 0."""
@@ -219,10 +241,15 @@ class Book:
 
 
 class Denies:
-    """What the text takes out of scope, kept to what is in scope today."""
+    """What the text takes out of scope, kept to what is in scope today. Every line that does
+    so is kept, because the user may answer one of them and not the others."""
 
     def __init__(self, book, hosts):
         self.book, self.table, self.hosts, self.paths = book, hosts, {}, {}
+        self.named = set()
+        # Once for each line: a long one may name thousands of paths.
+        self.said = functools.cache(
+            lambda source, n: {"sha": book.sha(source, n), **book.quote(source, n)})
         self.ours = sorted({assets.host_of(h["entry"]) for h in hosts})
 
     def host(self, name, source, n, by):
@@ -234,8 +261,15 @@ class Denies:
                 return
         elif not any(assets.covers(ours, name) for ours in self.ours):
             return
-        self.hosts.setdefault(name, {"entry": name, "why": "text", "by": by,
-                                     **self.book.quote(source, n)})
+        self.hosts.setdefault((name, source, n), {
+            "entry": name, "why": "text", "by": by, **self.said(source, n)})
+        self.count(name, source, n)
+
+    def count(self, *named):
+        """A hostile text could name so many that no guard gets through them."""
+        self.named.add(named)
+        if len(self.named) > MOST_DENIES or len(self.paths) > MOST_PATHS:
+            raise ValueError("the text names more hosts and paths than can be right")
 
     def path(self, name, path, source, n, by):
         """Without a name: on the asset whose instruction this is, or else everywhere."""
@@ -250,11 +284,10 @@ class Denies:
                 self.book.notice("path-not-enforced", source, n)
             elif name in self.ours or any(assets.covers(ours, name) for ours in self.ours):
                 verb = "deny" if by == "reader" else "unclear"
-                self.paths.setdefault((name, path, verb), {
+                self.paths.setdefault((name, path, verb, source, n), {
                     "verb": verb, "host": name, "path": path, "by": by,
-                    **self.book.quote(source, n)})
-        if len(self.paths) + len(self.hosts) > MOST_DENIES:
-            raise ValueError("the text names more hosts and paths than can be right")
+                    **self.said(source, n)})
+                self.count(path, source, n)
 
     def tripwire(self, source, n):
         """The addresses on a line that says something is out of scope."""
@@ -278,7 +311,7 @@ class Denies:
         assets.widen(found)
         entries = {}
         for item in found["denied"]:
-            entries.setdefault(item["entry"], item)
+            entries.setdefault((item["entry"], item["source"], item["line"]), item)
         return [entries[k] for k in sorted(entries)], [self.paths[k] for k in sorted(self.paths)]
 
 
@@ -286,15 +319,20 @@ def build(snapshot, read, vocab):
     """The rows and restrictions in the program's text. `read` is what reader.validate gave,
     or None while nobody has read the text."""
     program, words, book = fields(snapshot["program"]), Words(vocab), Book(sources(snapshot))
-    denies = Denies(book, assets.generate(snapshot["structured_scopes"])["hosts"])
+    table = assets.generate(snapshot["structured_scopes"])
+    denies = Denies(book, table["hosts"])
     read = read or {}
 
-    quoted = from_reader(book, denies, read)
+    quoted = from_reader(book, denies, read, vocab)
     from_program(book, snapshot, program, words)
     from_core(book, vocab, words)
     tripwires(book, denies, words, quoted)
-    rate = from_rates(book, read.get("limits", []), words)
+    rates = from_rates(book, read.get("limits", []), words)
     unread(book, snapshot["program"], read.get("links", []))
+    for asset in table["other"]:
+        if not asset["in"] and asset["type"] not in assets.NAME_TYPES:
+            book.notice("exclusion-not-understood", f"scope:{asset['asset']}",
+                        quote=asset["identifier"])
 
     rows = [book.row(f"method:{name}", m["silence"],
                      "silence" if m["silence"] == "allowed" else "default",
@@ -309,15 +347,16 @@ def build(snapshot, read, vocab):
     rows += type_rows(book, snapshot, vocab, words)
 
     denied_hosts, denied_paths = denies.result()
-    return {"rows": rows, "rate": rate, "headers": [headers[h] for h in sorted(headers)],
-            "denied_hosts": denied_hosts, "denied_paths": denied_paths,
-            "notices": noticed(book, rows),
+    return {"rows": rows, "rates": rates, "denied_hosts": denied_hosts,
+            "denied_paths": denied_paths, "notices": noticed(book, rows),
+            "lines": {(source, words) for source, text in book.texts.items()
+                      for line in text["lines"] if (words := normalise(clean(line)))},
             "program": {"submission_state": program.get("submission_state"),
                         "gateway": program.get("gateway"),
                         "open_scope": program.get("open_scope") is True}}
 
 
-def from_reader(book, denies, read):
+def from_reader(book, denies, read, vocab):
     """Takes over the reader's rows. Returns the lines it quoted for each row and source."""
     quoted = {}
     for kind, name in (("method", "methods"), ("type", "bug_types")):
@@ -330,6 +369,9 @@ def from_reader(book, denies, read):
                 continue
             else:
                 permit(book, row, source, n)
+                # Of these nobody is asked, so a word on the line that restricts still counts.
+                if kind == "type" or vocab["methods"][r["id"]]["silence"] == "allowed":
+                    continue
             quoted.setdefault((row, source), set()).add(n)
     for r in read.get("denied_hosts", []):
         denies.host(r["host"], r["source"], r["line"], "reader")
@@ -351,6 +393,15 @@ def permit(book, row, source, n):
             book.add(row, source, at, "unclear", "tripwire")
         return
     book.add(row, source, n, "allowed", "reader")
+    # The sentence may go on below, whatever the next rows start with, and hold a condition.
+    lines = book.texts[source]["lines"]
+    for i in range(n, min(n + LONGEST_SENTENCE, len(lines))):
+        text = normalise(lines[i])
+        if (not text or normalise(lines[i - 1])[-1:] in tuple(".!?:;")
+                or level(lines, i) not in (7, 8)):
+            break
+        limits = RESTRICTS.search(text) or i in book.warned[source]
+        book.add(row, source, i + 1, "unclear" if limits else "allowed", "tripwire")
     if row.startswith("type:"):
         return
     if RESTRICTS.search(normalise(line)):
@@ -399,6 +450,13 @@ def from_core(book, vocab, words):
 def tripwires(book, denies, words, quoted):
     """Lines that restrict something and that the reader did not quote for it."""
     mapped = {source for row in book.found.values() for source, *_, by in row if by == "api"}
+    # Lines about one bug type often name others in passing. Those are left alone when the
+    # reader found them asked for on a line that restricts nothing.
+    typed = {(source, n) for (row, source), lines in quoted.items() if row.startswith("type:")
+             for n in lines}
+    wanted = {row for row, found in book.found.items() for source, n, verdict, by in found
+              if (verdict, by) == ("allowed", "reader")
+              and not RESTRICTS.search(normalise(book.line(source, n)))}
     for source, text in book.texts.items():
         kind = source.split(":")[0]
         if kind in ("core", "standard"):
@@ -414,8 +472,10 @@ def tripwires(book, denies, words, quoted):
             elif not RESTRICTS.search(line):
                 continue
             # The details of an exclusion name other types only to explain it.
+            passing = wanted if typed.issuperset((source, n) for n in numbers) else ()
             for row in [f"method:{m}" for m in words.methods(line)] + [
-                    f"type:{t}" for t in words.types(line) if source not in mapped]:
+                    row for t in words.types(line)
+                    if source not in mapped and (row := f"type:{t}") not in passing]:
                 if not quoted.get((row, source), set()).issuperset(numbers):
                     for n in filter(None, (above, *numbers)):
                         book.add(row, source, n, "unclear", "tripwire")
@@ -425,13 +485,15 @@ def tripwires(book, denies, words, quoted):
 
 
 def from_rates(book, limits, words):
-    """The lowest limit in whole requests per second, or None. Below one it is 0."""
-    found, row = [], "limit:rate"
+    """Every line that states a limit, with that in whole requests per second. Below one it
+    is 0."""
+    found, row = {}, "limit:rate"
 
     def limit(count, seconds, source, n, by):
         book.add(row, source, n, "allowed", by)
         if seconds < SECONDS["d"]:
-            found.append(count / seconds)
+            rate = math.floor(min(count / seconds, 10**6))
+            found[source, n] = min(rate, found.get((source, n), rate))
         else:
             book.notice("limit-not-enforced", source, n)
 
@@ -454,7 +516,8 @@ def from_rates(book, limits, words):
             if (not stated and (source, n) not in known
                     and words.rate.search(line) and RESTRICTS.search(line)):
                 book.add(row, source, n, "unclear", "tripwire")
-    return math.floor(min(*found, 10**6)) if found else None
+    return [{"rate": rate, "sha": book.sha(source, n), **book.quote(source, n)}
+            for (source, n), rate in found.items()]
 
 
 def unread(book, program, marked):
@@ -483,10 +546,11 @@ def type_rows(book, snapshot, vocab, words):
     listed, others = set(), []
     for weakness in sorted(snapshot["weaknesses"], key=lambda w: name_of("weakness", w)):
         about, source = weakness["attributes"], name_of("weakness", weakness)
-        if name := words.type_of(about.get("external_id"), about["name"]):
+        title = about.get("name") or "a weakness without a name"
+        if name := words.type_of(about.get("external_id"), title):
             listed.add(name)
             continue
-        book.texts[source] = {"lines": [clean(about["name"])], "link": ""}
+        book.texts[source] = {"lines": [clean(title)], "link": ""}
         row = "type:other-" + source.split(":")[1]
         book.add(row, source, 1, "unclear", "default")
         others.append(book.row(row, "unclear", "default"))

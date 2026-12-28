@@ -7,7 +7,7 @@ import unicodedata
 import unittest
 from pathlib import Path
 
-from bounty_scope import assets, reader, rules, text
+from bounty_scope import assets, reader, rules, state, text
 
 VOCAB = rules.load_vocab()
 WORDS = rules.Words(VOCAB)
@@ -88,7 +88,10 @@ def says(id, verdict, quote, source="policy", unless=None):
 def build(shot, **rows):
     """As the service does it, with a reader that answers `rows`."""
     read = reader.validate(form(**rows), rules.sources(shot)) if rows else None
-    return rules.build(shot, read, VOCAB)
+    built = rules.build(shot, read, VOCAB)
+    return {**built,  # and what state.merge reads from it
+            "rate": min((r["rate"] for r in built["rates"]), default=None),
+            "headers": [r["id"][7:] for r in built["rows"] if r["kind"] == "header"]}
 
 
 def row(built, id):
@@ -125,6 +128,17 @@ class Sources(unittest.TestCase):
             "exclusion:5": ["Spam", "Of any kind.", "Really."],
             "standard:1": ["IDOR", "Ids are public."], "standard:2": ["LEAKED_CREDENTIALS"],
             "update:3": ["News", "Text."]})
+
+    def test_a_line_from_the_note_on_an_asset_names_the_asset(self):
+        """So nobody takes it for a rule about the whole program."""
+        note = "No scanners, and /old is out of scope."
+        built = build(snapshot("No scanners.", scopes=[scope("a.acme.test\x1b[2J", 7, note),
+                                                       scope("b.acme.test", 8, note)]))
+        found = row(built, "method:automated-scanning")["evidence"]
+        self.assertEqual({e["source"]: e.get("note_on") for e in found}, {
+            "policy": None, "scope:7": "a.acme.test [2J", "scope:8": "b.acme.test"})
+        self.assertEqual({(p["host"], p["note_on"]) for p in built["denied_paths"]},
+                         {("b.acme.test", "b.acme.test")})
 
     def test_the_order_of_the_api_does_not_matter(self):
         rows = [scope("a.acme.test", n, f"Note {n}.") for n in (9, 10, 2)]
@@ -168,12 +182,26 @@ class Methods(unittest.TestCase):
         self.assertEqual((verdict(built, "limit:rate"), built["rate"], built["headers"]),
                          ("allowed", None, []))
 
+    def test_every_quote_is_known_as_a_line_of_the_text(self):
+        """By this merge() sees whether the line of an earlier rule still stands."""
+        long = "- **Never** use automated tools on shop.acme.test, " + "please " * 60
+        built = build(snapshot(f"# Rules\n{long}\n", [scope("*.acme.test", 1)]))
+        found = [e for r in built["rows"] for e in r["evidence"] if e["quote"]]
+        self.assertGreater(len(found[0]["quote"]), 0)
+        for e in found + built["denied_hosts"]:
+            self.assertIn(state.line_of(e), built["lines"])
+        self.assertIn(300, [len(e["quote"]) for e in built["denied_hosts"]])
+
     def test_the_core_list_bans_with_its_own_line(self):
         built = build(snapshot())
         self.assertIn("Issues relating to excessive traffic/requests (e.g., DoS, DDoS)",
                       quotes(built, "method:dos", "core"))
         self.assertIn("Social engineering attacks (e.g., phishing, opening support requests)",
                       quotes(built, "method:social-engineering", "core"))
+
+    def test_other_spellings_on_the_core_page(self):
+        core = CORE.replace("CSV injection", "Comma Separated Values (CSV) injection")
+        self.assertEqual(codes(build(snapshot(core=core))), [])
 
     def test_a_core_page_that_lost_its_lines_bans_all_the_same(self):
         built = build(snapshot(core="This page has moved."))
@@ -242,6 +270,32 @@ class Methods(unittest.TestCase):
             self.assertEqual(verdict(built, "method:ai-tools"), "unclear", line)
             self.assertIn(line, quotes(built, "method:ai-tools", "tripwire"))
 
+    def test_what_confidential_is_said_of(self):
+        allowed = "You may use AI tools."
+        for line in ("Never open confidential issues of other customers.",
+                     "Bugs without confidentiality impact are not rewarded.",
+                     "Do not read confidential customer documents.",
+                     "Only bugs with a high confidentiality, integrity or availability score."):
+            built = build(snapshot(f"{allowed}\n{line}"),
+                          methods=[says("ai-tools", "allowed", allowed)])
+            self.assertEqual(verdict(built, "method:ai-tools"), "allowed", line)
+
+    def test_a_permission_that_nobody_is_asked_about_has_no_condition(self):
+        """The reader calls these allowed, as it was told to, and quotes the condition."""
+        for name, id, line in (
+                ("methods", "manual", "Testing is paused: do not test any of our systems."),
+                ("methods", "manual", "Manual testing is allowed only between 9:00 and 17:00."),
+                ("methods", "test-accounts", "You may create test accounts, but no more than two."),
+                ("methods", "code-review", "You may decompile our apps, except the payment app."),
+                ("bug_types", "xss", "XSS must never be tested."),
+                ("bug_types", "xss", "We welcome XSS, but do not test XSS on the checkout page.")):
+            built = build(snapshot(line), **{name: [says(id, "allowed", line)]})
+            kind = "method" if name == "methods" else "type"
+            self.assertEqual(verdict(built, f"{kind}:{id}"), "unclear", line)
+        line = "IDOR is what we look for."
+        built = build(snapshot(line), bug_types=[says("idor", "allowed", line)])
+        self.assertEqual(verdict(built, "type:idor"), "allowed")
+
     def test_a_pause_in_an_update_reaches_manual_testing(self):
         built = build(snapshot(updates=[update("Freeze", "We are pausing all testing.", 4)]))
         self.assertEqual(verdict(built, "method:manual"), "unclear")
@@ -277,7 +331,9 @@ class Tripwires(unittest.TestCase):
                     "Autom\u0430ted sc\u0430nning is n\u043et allowed.",
                     "\uff33canning is prohibited.", "Sc&#97;nning is prohibited.",
                     "Please don\u2019t run scanners.", "SCANNERS ARE FORBIDDEN",
-                    "[Scanning](https://acme.test/x) is off-limits.", "No nuclei, no katana."):
+                    "[Scanning](https://acme.test/x) is off-limits.", "No nuclei, no katana.",
+                    "Nuc\u2800lei is prohibited.", "Nuc\U0001d159lei is prohibited.",
+                    "Scanning is out of ~~scope~~.", "Sc~~ann~~ing is prohibited."):
             self.assertEqual(verdict(self.scan(ban), "method:automated-scanning"), "unclear", ban)
 
     def test_a_ban_by_its_heading(self):
@@ -299,6 +355,45 @@ class Tripwires(unittest.TestCase):
                        "We do not accept:\n- Spam\n\nTools we like:\n- Port scans"):
             self.assertEqual(verdict(self.scan(*layout.split("\n")), "method:automated-scanning"),
                              "allowed", layout)
+
+    def test_a_heading_that_brings_back_into_scope(self):
+        for layout in ("## Out of scope\n- Spam\n### In scope\n- Port scans",
+                       "## Out of scope\n- Spam\n  - **In-scope examples:**\n    - Port scans"):
+            self.assertEqual(verdict(self.scan(*layout.split("\n")), "method:automated-scanning"),
+                             "allowed", layout)
+        for layout in ("## Out of scope\n### In scope, but only with our consent\n- Port scans",
+                       "## Out of scope\n### In scope elsewhere, prohibited here\n- Port scans",
+                       "## Out of scope\n### Not in scope\n- Port scans",
+                       "## Out of scope\n### Tools in scope of this list\n- Port scans"):
+            self.assertEqual(verdict(self.scan(*layout.split("\n")), "method:automated-scanning"),
+                             "unclear", layout)
+
+    def test_a_heading_in_lower_case_below_a_long_row(self):
+        long = "We run a friendly program and love to hear from researchers around the whole world"
+        rows = [self.PERMIT, "", long, "not allowed", "- Port scans", "- mover.acme.test"]
+        built = build(snapshot("\n".join(rows), scopes=[scope("*.acme.test", 1, type="WILDCARD")]),
+                      methods=[says("automated-scanning", "allowed", self.PERMIT)])
+        self.assertEqual(verdict(built, "method:automated-scanning"), "unclear")
+        self.assertIn("mover.acme.test", {d["entry"] for d in built["denied_hosts"]})
+        built = self.scan("", long, "but spam is not allowed.", "- Port scans")
+        self.assertEqual(verdict(built, "method:automated-scanning"), "allowed")
+
+    def test_the_rest_of_a_permission(self):
+        """Whatever the next row of the paragraph starts with."""
+        first = "You may run automated scanners on the lab"
+        for rest in ("NEVER on anything else.", "**Never on anything else.**",
+                     "2 hosts at a time\nOnly at night."):
+            built = build(snapshot(f"{first}\n{rest}"), methods=[
+                says("automated-scanning", "allowed", first)])
+            self.assertEqual(verdict(built, "method:automated-scanning"), "unclear", rest)
+            self.assertEqual(quotes(built, "method:automated-scanning"),
+                             [first, *rest.split("\n")])
+        for rest in ("\nNever send spam.", "- Never send spam.", "# Never send spam"):
+            built = build(snapshot(f"{first}\n{rest}"), methods=[
+                says("automated-scanning", "allowed", first)])
+            self.assertEqual(verdict(built, "method:automated-scanning"), "allowed", rest)
+        self.assertEqual(verdict(self.scan("Never send spam."), "method:automated-scanning"),
+                         "allowed")
 
     def test_a_permission_under_a_heading_that_forbids(self):
         shot = snapshot("## Not permitted\n- Automated scanning of any host")
@@ -349,6 +444,9 @@ class Tripwires(unittest.TestCase):
                        "Automated sc\u0430nning is allowed.",
                        "Automated scanning\u202e is allowed.",
                        "Automated scanning&#8203; is allowed.",
+                       "Automated scanning\u2800 is allowed.",
+                       "Automated scanning\U0001d159 is allowed.",
+                       "Automated scanning\U00016fe4 is allowed.",
                        "Automated scanning is allowed.\U000e0041\U000e0042"):
             built = build(snapshot(policy), methods=[
                 says("automated-scanning", "allowed", "Automated scanning is allowed")])
@@ -418,6 +516,7 @@ class Approval(unittest.TestCase):
         before = self.sha(self.AI)
         changed = "You may use AI tools for your research on Mondays."
         self.assertNotEqual(self.sha(changed, quote=changed), before)
+        self.assertNotEqual(self.sha(f"~~{self.AI}~~"), before)  # struck out
         for new in ("AI tools must not see customer data.", "Everything here is confidential."):
             self.assertNotEqual(self.sha(self.AI, new), before)
         self.assertNotEqual(
@@ -445,6 +544,26 @@ class Types(unittest.TestCase):
         built = build(snapshot(line), bug_types=[says("sqli", "allowed", line)])
         self.assertEqual(verdict(built, "type:sqli"), "unclear")
 
+    def test_a_line_quoted_for_one_type_still_excludes_the_others(self):
+        ban = "- Cross-site scripting, CSRF and SQL injection"
+        shot = snapshot(f"We love SQL injection reports.\n## Out of scope\n{ban}", weaknesses=[
+            *LISTED, weakness("CSRF", "cwe-352", 5), weakness("SQL Injection", "cwe-89", 6)])
+        for more in ([], [says("csrf", "allowed", ban), says("sqli", "allowed", ban)]):
+            built = build(shot, bug_types=[says("xss", "not_rewarded", ban), *more])
+            self.assertEqual([verdict(built, f"type:{t}") for t in ("xss", "csrf", "sqli")],
+                             ["not_rewarded", "unclear", "unclear"])
+
+    def test_a_type_that_another_line_names_in_passing(self):
+        wish = "XSS in any of our shops is what we look for."
+        for other in ("Missing security headers are not accepted, unless you show XSS.",
+                      "## Not accepted\n- Missing security headers against XSS"):
+            shot = snapshot(f"{wish}\n{other}")
+            headers = says("security-headers", "not_rewarded", other.split("\n")[-1])
+            for rows, want in (([headers], "unclear"),
+                               ([says("xss", "allowed", wish)], "unclear"),
+                               ([says("xss", "allowed", wish), headers], "allowed")):
+                self.assertEqual(verdict(build(shot, bug_types=rows), "type:xss"), want, other)
+
     def test_a_weakness_nobody_knows(self):
         odd = weakness("Frobnication\x1b[31m of the \u202ewidget", "cwe-99999", 77)
         built = build(snapshot(weaknesses=[odd]))
@@ -457,9 +576,14 @@ class Types(unittest.TestCase):
                          ("Cross-site Scripting (XSS) - Stored", "xss"),
                          ("Login CSRF", "csrf-login-logout"), ("Blind SSRF", "ssrf"),
                          ("Self-XSS", "self-xss"), ("OAuth", "oauth"),
-                         ("SQL Injection", "sqli"), ("frobnication", None), ("", None),
+                         ("SQL Injection", "sqli"), ("sql-injection", "sqli"),
+                         ("Rate limiting", "rate-limit-missing"),
+                         ("rate-limiting", "rate-limit-missing"),
+                         ("frobnication", None), ("", None),
                          ("SQL injection and XSS", None)):
             self.assertEqual(WORDS.type_of(name), id, name)
+        for id in VOCAB["types"]:
+            self.assertEqual(WORDS.type_of(id), id)
 
     def test_an_exclusion(self):
         shot = snapshot(exclusions=[
@@ -594,6 +718,28 @@ class Denies(unittest.TestCase):
                                    updates=[update(title, "mover.acme.test", 1)]))
             self.assertEqual({d["entry"] for d in built["denied_hosts"]}, want)
 
+    def test_every_line_that_excludes_is_kept(self):
+        """The user may answer one of them and not the other."""
+        def shas(*lines):
+            return [d["sha"] for d in self.built("\n".join(lines))["denied_hosts"]
+                    if d["entry"] == "mover.acme.test"]
+        one, two = "Do not test mover.acme.test.", "We removed mover.acme.test and its shop."
+        first, second = shas(one, two)
+        self.assertNotEqual(first, second)
+        self.assertEqual(shas("Hi.", two, "", f"**{one}**"), [second, first])
+        self.assertNotEqual(shas("## Out of scope", "- mover.acme.test"),
+                            shas("## Excluded for now", "- mover.acme.test"))
+
+    def test_an_excluded_asset_that_no_rule_expresses(self):
+        table = [scope(identifier, n, ok=False, type=type) for n, (identifier, type) in enumerate((
+            ("admin{1..9}.acme.test", "WILDCARD"), ("Acme\x1b[2J Payments", "OTHER"),
+            ("no.acme.test", "URL"), ("{pay,bank}.acme.test", "WILDCARD"),
+            ("com.acme.app", "GOOGLE_PLAY_APP_ID"), ("Acme Box", "HARDWARE")), 1)]
+        built = build(snapshot(scopes=[*table, scope("Any host of ours", 9, type="OTHER")]))
+        self.assertEqual({(n["code"], n["source"]): n["quote"] for n in built["notices"]}, {
+            ("exclusion-not-understood", "scope:1"): "admin{1..9}.acme.test",
+            ("exclusion-not-understood", "scope:2"): "Acme [2J Payments"})
+
     def test_a_host_outside_the_table_is_left_alone(self):
         line = "Do not report bugs in github.com to us."
         self.assertEqual(self.hosts(line, denied_hosts=[
@@ -634,6 +780,18 @@ class Denies(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.built(policy)
 
+    def test_many_paths_on_many_hosts(self):
+        def paths(hosts, count):
+            lines = [f"Nobody may open /admin{n} here." for n in range(count)]
+            table = [scope(f"h{n}.acme.test", n) for n in range(hosts)]
+            built = build(snapshot("\n".join(lines), scopes=table), denied_paths=[
+                {"host": None, "path": f"/admin{n}", "source": "policy", "quote": line}
+                for n, line in enumerate(lines)])
+            return len(built["denied_paths"])
+        self.assertEqual(paths(100, 60), 6000)
+        with self.assertRaises(ValueError):
+            paths(300, 200)
+
 
 class Limits(unittest.TestCase):
     def test_rates_in_the_text(self):
@@ -649,6 +807,23 @@ class Limits(unittest.TestCase):
             built = build(snapshot(line), methods=[])
             self.assertEqual(built["rate"], rate, line)
             self.assertIs(type(built["rate"]), int if rate is not None else type(None))
+
+    def test_every_line_with_a_rate_is_kept(self):
+        """So that the user can say that one of them is about something else."""
+        def rates(*lines):
+            return build(snapshot("\n".join(lines)), methods=[])["rates"]
+        lines = ("Stay under 5 requests per second.", "Password resets: 5 requests per hour.",
+                 "At most 600 requests per minute, or 20 requests per second.")
+        found = rates(*lines)
+        self.assertEqual([(r["rate"], r["source"], r["line"], r["quote"]) for r in found],
+                         [(5, "policy", 1, lines[0]), (0, "policy", 2, lines[1]),
+                          (10, "policy", 3, lines[2])])
+        self.assertEqual(build(snapshot("\n".join(lines)), methods=[])["rate"], 0)
+        shas = [r["sha"] for r in found]
+        self.assertEqual(len(set(shas)), 3)
+        self.assertEqual([r["sha"] for r in rates("Hi.", *lines[::-1])], shas[::-1])
+        self.assertNotEqual([r["sha"] for r in rates("## Prohibited", *lines)][0], shas[0])
+        self.assertEqual(rates("Welcome."), [])
 
     def limited(self, line, value, per="program"):
         return build(snapshot(line), limits=[

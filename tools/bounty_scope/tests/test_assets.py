@@ -64,8 +64,14 @@ def whys(result):
     return [o["why"] for o in result["other"]]
 
 
-def notes(result, code):
-    return {n["entry"] for n in result["notes"] if n["code"] == code}
+def covered(result):
+    return {x.get("entry") or x["repo"] for x in result["hosts"] + result["repos"] if x["covered"]}
+
+
+def listed(result):
+    """The entries that take in more than HackerOne's row, with what stands there."""
+    return {x.get("entry") or x["repo"]: x["listed"] for x in result["hosts"] + result["repos"]
+            if x["listed"]}
 
 
 class InScope(unittest.TestCase):
@@ -109,9 +115,8 @@ class InScope(unittest.TestCase):
                 ("x.acme.test", "QUANTUM_THING"), ("x.acme.test", None), ("x.acme.test", "url")):
             self.assertEqual(self.one(identifier, type), "type")
 
-    def test_an_unknown_type_is_pointed_out(self):
+    def test_an_unknown_type_is_counted(self):
         result = assets.generate([row("x.acme.test", "QUANTUM_THING"), row("y", "bad\ntype")])
-        self.assertEqual(notes(result, "unknown-type"), {"QUANTUM_THING", "UNKNOWN"})
         self.assertEqual(result["counts"], {"QUANTUM_THING": 1, "UNKNOWN": 1})
 
     def test_only_true_puts_an_asset_in_scope(self):
@@ -181,24 +186,26 @@ class InScope(unittest.TestCase):
                            "Any asset of Acme", "a.acme.test, *.com"):
             self.assertEqual(self.one(identifier, "OTHER"), "prose")
 
-    def test_a_path_is_left_out_beside_its_whole_host(self):
-        result = assets.generate([row("https://acme.test/studio", id=1), row("acme.test", id=2)])
-        self.assertEqual(hosts(result), ["acme.test"])
-        self.assertEqual(notes(result, "path-in-whole-host"), {"https://acme.test/studio"})
-        result = assets.generate([row("https://a.acme.test/studio"), row("*.acme.test")])
-        self.assertEqual(hosts(result), ["*.acme.test", "https://a.acme.test/studio"])
+    def test_a_path_stays_beside_its_whole_host(self):
+        """It may pay nothing while the host pays."""
+        for whole in ("a.acme.test", "*.acme.test"):
+            result = assets.generate([row("https://a.acme.test/studio", pays=False), row(whole)])
+            self.assertEqual({h["entry"]: h["pays"] for h in result["hosts"]},
+                             {whole: True, "https://a.acme.test/studio": False})
 
-    def test_what_the_entry_cannot_say_is_noted(self):
-        result = assets.generate([row("https://a.acme.test:8443/x"), row("b.acme.test/x?tab=1")])
-        self.assertEqual(notes(result, "port-dropped"), {"https://a.acme.test/x"})
-        self.assertEqual(notes(result, "query-dropped"), {"https://b.acme.test/x"})
+    def test_an_entry_wider_than_the_row_says_what_was_listed(self):
+        wider = {"https://a.acme.test/x": "https://a.acme.test:8443/x",
+                 "https://b.acme.test/x": "b.acme.test/x?tab=1", "c.acme.test": "c.acme.test:8443"}
+        same = ["d.acme.test", "https://e.acme.test/x/", "https://f.acme.test/{id}/x", "*.g.test"]
+        result = assets.generate([row(identifier) for identifier in (*wider.values(), *same)])
+        self.assertEqual(len(result["hosts"]), 7)
+        self.assertEqual(listed(result), wider)
 
     def test_the_same_entry_twice_is_marked_the_careful_way(self):
         rows = [row("app.acme.test", id=1), row("https://app.acme.test", pays=False, id=2)]
         for order in (rows, rows[::-1]):
             result = assets.generate(order)
             self.assertEqual([(h["asset"], h["pays"]) for h in result["hosts"]], [("2", False)])
-            self.assertEqual({n["asset"] for n in result["notes"]}, {"1"})
 
     def test_an_unknown_severity_is_dropped(self):
         result = assets.generate([row("app.acme.test", severity="critical pays\n*.evil.example")])
@@ -253,10 +260,8 @@ class OutOfScope(unittest.TestCase):
         }.items():
             result = assets.generate([out("https://app.acme.test" + written)])
             self.assertEqual(paths(result), {("app.acme.test", path)} if path else set(), written)
-            # What a path rule cannot say excludes the whole host, and that is noted.
+            # What a path rule cannot say excludes the whole host.
             self.assertEqual("app.acme.test" in denied(result), path is None, written)
-            self.assertEqual(notes(result, "path-widened"),
-                             {"app.acme.test"} if path is None and written.strip("/*") else set())
 
     def test_hosts_inside_prose(self):
         result = assets.generate([
@@ -294,8 +299,36 @@ class OutOfScope(unittest.TestCase):
             self.assertEqual(found, {entry}, identifier)
         # The guards know no ports, so the whole host goes.
         result = assets.generate([row("acme.test"), out("acme.test:8443")])
-        self.assertEqual(notes(result, "port-dropped"), {"acme.test"})
-        self.assertEqual(notes(result, "covered-by-exclusion"), {"acme.test"})
+        self.assertEqual(covered(result), {"acme.test"})
+
+    def test_one_word_for_several_names(self):
+        for identifier, names in {
+            "{pay,bank}.acme.test": {"pay.acme.test", "bank.acme.test"},
+            "{pay, bank}.acme.test": {"pay.acme.test", "bank.acme.test"},
+            "(blog|shop).acme.test": {"blog.acme.test", "shop.acme.test"},
+            "https://(blog|shop).acme.test": {"blog.acme.test", "shop.acme.test"},
+            "api-{eu,us}.{a,b}.test": {f"api-{x}.{y}.test" for x in ("eu", "us") for y in "ab"},
+            "(|www.)acme.test": {"acme.test", "www.acme.test"},
+            "{no.acme.test,old.acme.test}": {"no.acme.test", "old.acme.test"},
+            "Hosts (no.acme.test|old.acme.test)": {"no.acme.test", "old.acme.test"},
+            ".corp.acme.test": {"*.corp.acme.test"},
+            "Internal: .corp.acme.test, .dev.acme.test": {"*.corp.acme.test", "*.dev.acme.test"},
+            ".{corp,dev}.acme.test": {"*.corp.acme.test", "*.dev.acme.test"},
+        }.items():
+            result = assets.generate([out(identifier, "WILDCARD")])
+            self.assertEqual(denied(result, "table"), names, identifier)
+        result = assets.generate([out("acme.test/{admin,staff}/x")])
+        self.assertEqual(paths(result), {("acme.test", "/admin/x"), ("acme.test", "/staff/x")})
+
+    def test_a_list_that_cannot_be_read_is_kept_for_the_user(self):
+        for identifier in ("admin{1..9}.acme.test", "{a,b}" * 7 + ".acme.test"):
+            result = assets.generate([out(identifier, "WILDCARD")])
+            self.assertEqual([o["identifier"] for o in result["other"]], [identifier])
+
+    def test_a_list_or_a_leading_dot_never_puts_in_scope(self):
+        for identifier in ("{pay,bank}.acme.test", "(a|b).acme.test", ".acme.test"):
+            result = assets.generate([row(identifier, "WILDCARD")])
+            self.assertEqual((hosts(result), len(result["other"])), ([], 1), identifier)
 
     def test_a_range_of_addresses_is_excluded_whole(self):
         for identifier in ("203.0.113.8-203.0.113.11", "203.0.113.8 - 11", "203.0.113.8\u201311"):
@@ -326,9 +359,9 @@ class OutOfScope(unittest.TestCase):
             result = assets.generate([row(inside), out(outside)])
             self.assertEqual(hosts(result), [inside])
             self.assertTrue(denied(result) or paths(result))
-            self.assertEqual(notes(result, "covered-by-exclusion"), {inside})
+            self.assertEqual(covered(result), {inside})
         result = assets.generate([row("*.acme.test"), out("no.acme.test")])
-        self.assertEqual(notes(result, "covered-by-exclusion"), set())
+        self.assertEqual(covered(result), set())
 
 
 class Repos(unittest.TestCase):
@@ -369,9 +402,11 @@ class Repos(unittest.TestCase):
             self.assertEqual((repos(result), hosts(result)), ([], []), identifier)
             self.assertEqual(whys(result), [why], identifier)
 
-    def test_part_of_a_repo_is_noted(self):
-        result = assets.generate([row("https://github.com/acme/mono/tree/main/app", "SOURCE_CODE")])
-        self.assertEqual(notes(result, "repo-subpath"), {"github.com/acme/mono"})
+    def test_part_of_a_repo_brings_the_whole_repo_and_says_so(self):
+        result = assets.generate([row("https://github.com/acme/mono/tree/main/app", "SOURCE_CODE"),
+                                  row("https://github.com/acme/tool", "SOURCE_CODE")])
+        self.assertEqual(listed(result), {
+            "github.com/acme/mono": "https://github.com/acme/mono/tree/main/app"})
 
     def test_an_excluded_repo(self):
         repo = out("https://git.acme.test/Org/cli/", "SOURCE_CODE")
@@ -398,7 +433,7 @@ class Repos(unittest.TestCase):
                                   out("github.com/acme/*", "SOURCE_CODE")])
         self.assertEqual((repos(result), repos(result, inside=False)),
                          (["github.com/acme/tool"], ["github.com/acme/*"]))
-        self.assertEqual(notes(result, "covered-by-exclusion"), {"github.com/acme/tool"})
+        self.assertEqual(covered(result), {"github.com/acme/tool"})
 
 
 class Instructions(unittest.TestCase):
@@ -412,8 +447,6 @@ class Instructions(unittest.TestCase):
         self.assertEqual(repos(got), [])
         self.assertEqual(assets.scope_lines(got), assets.scope_lines(want))
         self.assertEqual(assets.path_lines(got), assets.path_lines(want))
-        self.assertEqual({(n["code"], n["asset"]) for n in got["notes"]
-                          if n["entry"] == "github.com/evil/repo"}, {("repo-in-instruction", "1")})
 
     def test_hosts_named_in_an_excluded_row(self):
         result = assets.generate([
@@ -423,10 +456,7 @@ class Instructions(unittest.TestCase):
                 " Mail help@m.acme.test or jo.acme.test@mail.example")])
         self.assertEqual(denied(result, "instruction"), {"forum.acme.test", "b.acme.test"})
         self.assertEqual(denied(result, "below"), {"*.forum.acme.test", "*.b.acme.test"})
-        self.assertEqual(notes(result, "exact-asset-named"),
-                         {"accounts.acme.test", "api.shop.test"})
-        self.assertEqual(notes(result, "host-in-instruction"), {"elsewhere.example"})
-        self.assertEqual(notes(result, "covered-by-exclusion"), set())
+        self.assertEqual(covered(result), set())
 
     def test_the_wildcard_itself_is_an_asset(self):
         result = assets.generate([row("*.acme.test"), out("Old", "OTHER", note="Not *.acme.test, "
@@ -442,31 +472,10 @@ class Instructions(unittest.TestCase):
                          ["git.acme.test/org/cli", "github.com/acme/old"])
         self.assertIn(("git.acme.test", "/org/cli"), paths(result))
         self.assertEqual(denied(result), set())
-        self.assertEqual(notes(result, "exact-asset-named"), {"github.com/acme/tool"})
 
 
 class Programs(unittest.TestCase):
     """Whole tables with the shape of real ones."""
-
-    def test_a_shop(self):
-        names = ["gateway.acme.test", "track.acme.test", "portal.acme.test", "bff.acme.test",
-                 "mobile.acme.test", "ir.acme.test", "internal.acme.test", "careers-acme.test",
-                 "http://help.acme.test"]
-        rows = [row("www.acme.test"), row("acme.AcmeApp", "APPLE_STORE_APP_ID"),
-                row("com.acme.app", "GOOGLE_PLAY_APP_ID"), out("Acme Payments", "OTHER")]
-        rows += [out(n) for n in names]
-        rows += [out(n, "WILDCARD") for n in ("*.order.test", "*.crawl.test", "*.bff-acme.test")]
-        rows += [out(n) for n in ("https://acme.test/merchant", "acme.test/gateway/*",
-                                  "acme.test/orders/drive/*")]
-        result = assets.generate(rows)
-        self.assertEqual(hosts(result), ["www.acme.test"])
-        self.assertEqual([len(denied(result, why)) for why in ("table", "parent", "below")],
-                         [12, 3, 9])
-        self.assertEqual(paths(result), {("acme.test", p) for p in (
-            "/merchant", "/gateway/*", "/orders/drive/*")})
-        self.assertEqual([(o["in"], o["why"]) for o in result["other"]],
-                         [(True, "type"), (True, "type"), (False, "prose")])
-        self.assertEqual((result["repos"], notes(result, "covered-by-exclusion")), ([], set()))
 
     def test_a_code_host_with_repos_of_its_own(self):
         base = "https://git.acme.test/acme-org/"
@@ -606,10 +615,10 @@ class Hostile(unittest.TestCase):
 
     def test_no_row_vanishes(self):
         for rows, _ in self.tables():
-            result = assets.generate(rows)
-            seen = {item["asset"] for key in ("hosts", "denied", "paths", "repos", "other", "notes")
-                    for item in result[key]}
-            self.assertEqual({r["id"] for r in rows} - seen, set(), rows)
+            for one in rows:
+                result = assets.generate([one])
+                self.assertTrue(any(result[key] for key in (
+                    "hosts", "denied", "paths", "repos", "other")), one)
 
     def test_nothing_is_in_scope_without_a_row_that_says_so(self):
         for rows, _ in self.tables():
@@ -623,7 +632,9 @@ class Hostile(unittest.TestCase):
         """A text that keeps the generator busy for minutes would hold up every sync."""
         start = time.process_time()
         for piece in ("a", "a.", "a+", "-", "://", "a://", "https://a", "git@a", "{a", "<", "*.",
-                      "1.1.1.1 ", "1.1.1.1-", "/:a", "@", "%25", "\u00e9", " ", "[a](", "a.b/;"):
+                      "1.1.1.1 ", "1.1.1.1-", "/:a", "@", "%25", "\u00e9", " ", "[a](", "a.b/;",
+                      "{a,", "{a, ", "(a|", "{a,b}", "{a,b}{c,d}{e,f}{g,h}{i,j}{k,l}.x.y ",
+                      " .a.b"):
             text = piece * (100_000 // len(piece))
             assets.generate([row("*.acme.test"), row(text, note=text), out(text, note=text),
                              out(text, "SOURCE_CODE"), row(text, "SOURCE_CODE")])
@@ -664,6 +675,30 @@ class Hostile(unittest.TestCase):
                      "--paths", paths, "--check", "https://shop.test" + path],
                     text=True, capture_output=True)
                 self.assertEqual(told.stdout.split("\t")[0], verdict, told.stderr)
+
+    @unittest.skipUnless(shutil.which("jq") and (GUARDS / "path-guard").exists(), "no guards")
+    def test_a_path_beside_its_whole_host_limits_nothing(self):
+        result = assets.generate([
+            row("https://www.acme.test/forum", pays=False), row("www.acme.test"),
+            row("https://a.shop.test/forum", pays=False), row("*.shop.test", "WILDCARD"),
+            row("https://lim.acme.test/forum")])
+        self.assertEqual(len(result["hosts"]), 5)
+        urls = {f"https://{host}{path}": host != "lim.acme.test" or path.startswith("/forum/")
+                for host in ("www.acme.test", "a.shop.test", "lim.acme.test")
+                for path in ("/", "/orders?id=1", "/forums", "/forum/x")}
+        with tempfile.TemporaryDirectory() as folder:
+            scope = Path(folder, "scope.txt")
+            scope.write_text(assets.scope_lines(result, "acme"))
+            told = subprocess.run(
+                ["bash", GUARDS / "scope-guard", "--filter"], text=True, capture_output=True,
+                input="\n".join(urls) + "\n",
+                env={"PATH": os.environ["PATH"], "CLAUDE_PROJECT_DIR": folder})
+            self.assertEqual(told.stdout.split(), [u for u, ok in urls.items() if ok], told.stderr)
+            for url, ok in urls.items():
+                told = subprocess.run(
+                    [sys.executable, "-I", GUARDS / "path-guard", "--scope", scope, "--check", url],
+                    text=True, capture_output=True)
+                self.assertEqual(told.stdout.split("\t")[0], "ok" if ok else "outside", url)
 
 
 if __name__ == "__main__":

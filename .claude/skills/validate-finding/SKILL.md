@@ -13,7 +13,9 @@ validation. Keep the two apart, and never report the first as the second.
 ## Before sending anything
 
 1. Re-read `scope.txt` and `program.md`. Confirm the exact host is in scope and
-   the bug class is not on the program's excluded list.
+   the bug class is not on the program's excluded list. In a folder with a `rules`
+   link, `check-scope --record` answers both and writes the answer into the file of
+   step 2. Go on only with a "yes".
 2. Open or create `findings/<short-slug>.md` (format at the end) with status
    `suspected` and the hypothesis in one sentence: which input, which flaw,
    what an attacker gains.
@@ -58,7 +60,8 @@ validation. Keep the two apart, and never report the first as the second.
 - [ ] The usual false positives are ruled out: a cached response, your own
       data, a staging or sandbox host, intended behaviour, an error or WAF page
       mistaken for success.
-- [ ] Still in scope, and not an excluded bug class.
+- [ ] Still in scope, and not an excluded bug class. With a `rules` link: a
+      `check-scope` answer of "yes" from today.
 
 If any box is empty, the status stays `suspected`, or becomes `rejected` with
 the reason. For a bug found in source code, the `fp-check` plugin is a thorough

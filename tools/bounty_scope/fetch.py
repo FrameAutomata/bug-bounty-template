@@ -8,6 +8,7 @@ import base64
 import hashlib
 import http.client
 import json
+import os
 import re
 import shutil
 import ssl
@@ -134,24 +135,33 @@ def seal(text):
 class Run:
     """The requests of one snapshot."""
 
-    def __init__(self, handle, get, now):
-        self.handle, self.get, self.now = handle, get, int(now)
+    def __init__(self, handle, get, now, file):
+        self.handle, self.get, self.now, self.file = handle, get, int(now), file
         self.started, self.log = time.monotonic(), []
+
+    def note(self, url, status, size, at):
+        """Logs one request, at once in the file, so that a failed sync leaves its log too."""
+        self.log.append({"method": "GET", "url": url, "status": status, "bytes": size, "at": at})
+        if self.file:
+            with open(self.file, "a", encoding="ascii") as file:
+                file.write(json.dumps(self.log[-1]) + "\n")
 
     def ask(self, source, url):
         """(status, body) of the first answer that is not a passing fault."""
+        # 409: a new version of the table went live while it was read.
+        passing = {0, 429, 409} if source == "bounty_table" else {0, 429}
         for wait in (*WAITS, None):
             at = self.now + int(time.monotonic() - self.started)
             try:
                 status, _, body = self.get(url, {"Accept": "application/json, text/html",
                                                  "User-Agent": "bounty-scope"})
             except Refused as refused:
+                self.note(url, 0, 0, at)
                 raise FetchFailed(source, str(refused)) from None
             except OSError:
                 status, body = 0, b""
-            self.log.append({"method": "GET", "url": url, "status": status, "bytes": len(body),
-                             "at": at})
-            if status != 0 and status != 429 and status < 500:
+            self.note(url, status, len(body), at)
+            if status not in passing and status < 500:
                 return status, body
             if wait is not None:
                 time.sleep(wait)
@@ -232,13 +242,23 @@ class Run:
             raise
 
 
-def take(handle, folder, *, get, core, now):
+def to_disk(path):
+    """So that a file, or the names in a folder, are still there after a power cut."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def take(handle, folder, *, get, core, now, log=None):
     """Writes one snapshot into a new folder under `folder`, named by its time, and returns
     that. `get` is network(token_file), `core` the last core.json or None, `now` in epoch
-    seconds. program.json and bounty_table.json hold the object inside `data`."""
+    seconds. program.json and bounty_table.json hold the object inside `data`. Every request
+    is also added to the file `log`, whether the snapshot comes to an end or not."""
     if not re.fullmatch(HANDLE, handle):
         raise FetchFailed("handle", "not a program's handle")
-    run = Run(handle, get, now)
+    run = Run(handle, get, now, log)
     name = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(run.now))
     target, part = Path(folder, name), Path(folder, f".{name}.part")
     if target.exists():
@@ -255,7 +275,10 @@ def take(handle, folder, *, get, core, now):
     try:
         for name, value in files.items():
             (part / f"{name}.json").write_text(json.dumps(value, indent=1) + "\n")
+            to_disk(part / f"{name}.json")
+        to_disk(part)
         part.rename(target)
+        to_disk(folder)
     finally:
         shutil.rmtree(part, ignore_errors=True)
     return target

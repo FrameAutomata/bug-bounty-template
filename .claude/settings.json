@@ -36,6 +36,9 @@
       "Edit(/scope.txt)",
       "Edit(/rate-limit.txt)",
       "Edit(/program.md)",
+      "Edit(/paths.txt)",
+      "Edit(/repos.txt)",
+      "Edit(/tools/**)",
       "Edit(/.claude/**)",
       "Edit(/.opencode/**)",
       "Edit(/opencode.json)",
@@ -57,7 +60,7 @@
         ]
       },
       {
-        "matcher": "^(Bash|Monitor|WebFetch|mcp__(burp|claude-in-chrome|playwright)__.*|mcp__.*[Ff]irecrawl.*__.*)$",
+        "matcher": "^(Bash|Monitor|WebFetch|mcp__(burp__|playwright|[Cc]laude[-_](in[-_][Cc]hrome|[Bb]rowser|[Pp]review)|computer-use|remote-devices|.*([Ff]irecrawl|evaluate|navigat|browser|devtools|puppeteer|selenium)).*)$",
         "hooks": [
           {
             "type": "command",

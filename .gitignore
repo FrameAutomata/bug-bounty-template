@@ -4,6 +4,9 @@
 /recon/
 /findings/
 /source/
+# Put here by program-rules import: a link to the program's rules, and the old scope.txt
+/rules
+/scope-notes.md
 *.burp
 *.har
 /.claude/settings.local.json

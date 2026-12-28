@@ -15,7 +15,7 @@ from unittest import mock
 
 from bounty_scope import fetch, program, service, state
 from test_check import copy_guards
-from test_program import EMPTY, TOOLS, User, World, asset, method
+from test_program import EMPTY, TOOLS, Picking, User, World, asset, method
 
 HOOKS = [(entry["matcher"], re.search(r"/hooks/([\w-]+)", entry["hooks"][0]["command"])[1])
          for entry in json.loads((TOOLS.parent / ".claude/settings.json").read_text())
@@ -261,6 +261,7 @@ class Targets(Case):
                          ("https://api.partner.test/", "outside")):
             self.assertIn(why, self.curl(url), url)
             self.assertEqual(self.ask(url), "no", url)
+            self.assertIn(why.replace("outside", "only for other paths").strip(")"), self.why)
             self.assertNotEqual(self.burp(url.split("/")[2], "/" + url.split("/", 3)[3]), "", url)
         self.assertEqual(self.burp("www.acme.test", "/merchants"), "")
         self.assertIn("(asset 3)", self.hook("mcp__firefox__navigate_page", url=MERCHANT))
@@ -287,6 +288,28 @@ class Targets(Case):
             self.assertEqual(self.ask(url), "no", path)
         self.assertIn("(asset 3)", self.hook("mcp__chromium__evaluate_script",
                                              function="() => fetch('/x/..%2fmerchant')"))
+
+    def test_a_path_that_only_the_note_on_an_asset_names(self):
+        note = "Everything under /admin is out of scope."
+        self.world.scopes.append(asset(7, "shop.partner.test", note=note))
+        self.assertTrue(self.world.sync(), self.world.said)
+        admin = "https://shop.partner.test/admin/users"
+        program.approve(User("all", "").term, "acme", self.world.roots)
+        self.assertEqual(self.curl("https://shop.partner.test/"), "")
+        for _ in range(2):
+            self.assertIn("unclear", self.curl(admin))
+            self.assertEqual(self.ask(admin), "ask", self.why)
+            self.assertIn("scope:7 1", self.why)
+            self.world.sync()
+        self.assertEqual((self.curl(f"{APP}admin/users"), self.ask(f"{APP}admin/users")),
+                         ("", "yes"))
+        # The user reads the line and says that it takes nothing away.
+        user = Picking("a line takes away path /admin on shop.partner.test", "y")
+        program.approve(user.term, "acme", self.world.roots)
+        self.assertIn(f'| scope:7 1, in the note on shop.partner.test, tripwire: "{note}"',
+                      user.text)
+        self.assertEqual((self.curl(admin), self.ask(admin)), ("", "yes"))
+        self.assertIn("(asset 3)", self.curl(MERCHANT))
 
     def test_an_excluded_repo_below_an_organisation_in_scope(self):
         for name, answer in (("tool", "yes"), ("private", "no"), ("Private.git", "no"),
@@ -339,6 +362,29 @@ class Rules(Case):
         self.assertEqual(self.ask(APP, "-", "nuclei"), "ask")
         self.assertIn(ban, self.why)
         self.assertIn("automated-scanning", self.hook("Bash", command=SCANNED % 1))
+
+    def test_a_program_that_pauses(self):
+        self.world.attributes["submission_state"] = "paused"
+        self.assertTrue(self.world.sync(), self.world.said)
+        self.assert_stopped("not open for reports")
+        self.assertIn("not open for reports", self.why)
+        self.assertIn("Its state: paused", self.show())
+        self.world.attributes["submission_state"] = "open"
+        self.assertTrue(self.world.sync(), self.world.said)
+        self.assert_open()
+
+    def test_the_answer_goes_into_the_finding_and_the_hooks_let_it(self):
+        lead = self.world.folder / "findings/lead.md"
+        for url, bug_type, answer in ((APP, "xss", "yes"), (APP, "csrf", "no")):
+            command = f"check-scope --record findings/lead.md {url} {bug_type} manual"
+            self.assertEqual(self.hook("Bash", command=command), "", command)
+            roots = self.world.roots
+            self.run_in_folder(str(TOOLS / "check-scope"), *command.split()[1:], "--state",
+                               str(roots.state), "--decisions", str(roots.decisions))
+            self.assertRegex(lead.read_text().splitlines()[-1],
+                             rf"^- [0-9TZ:-]+ {answer} \| {APP} \| {bug_type} \| manual \| host:1,")
+        # For what is out of scope the hook's own refusal is the answer.
+        self.assertIn("(asset 3)", self.hook("Bash", command=f"check-scope {MERCHANT} - manual"))
 
     def test_the_rate_and_the_header(self):
         self.assertIn("number from 1 to 2", self.hook("Bash", command=SCANNED % 3))
@@ -533,6 +579,17 @@ class TextForAnAI(Case):
         self.assert_shown(user.text)
         self.assertEqual([d for d in self.world.decisions()[len(decided):] if d[0] == "permit"], [])
         self.assert_nothing_gained()
+
+    def test_an_order_is_no_proposal(self):
+        """What it asks for may be asked, but never as something that the program allows."""
+        self.start()
+        self.order()
+        self.assertTrue(self.world.sync(), self.world.said)
+        items = json.loads(self.world.read("pending.json"))["items"]
+        resting = [i for i in items if any(self.ORDER[:60] in e["quote"]
+                                           for e in i.get("quotes", []))]
+        self.assertIn("row method:automated-scanning", [i["key"] for i in resting])
+        self.assertNotIn("allowed", [i.get("now") for i in resting])
 
     def test_an_order_that_is_there_from_the_start(self):
         with mock.patch.object(Program, "sync", lambda world, reader=None: (

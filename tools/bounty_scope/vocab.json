@@ -5,7 +5,7 @@
     "ai-tools": {
       "silence": "unclear",
       "tools": [],
-      "words": ["(?<![\\w.@/-])ai(?!\\.\\w|@|-?\\d)", "a\\.i", "gen(erative)?[- ]?ai", "artificial intelligence", "llms?", "language models?", "machine learning", "(chat)?gpt(-?\\d\\S*)?", "claude", "copilot", "gemini", "agentic", "(autonomous|coding) agents?", "confidential\\w*", "non-?disclosure", "nda", "(shar(e|ed|ing)|send|sent|upload|submit|past(e|ing)|transmit|disclos(e|ed|ing)|provid(e|ed|ing)|expos(e|ed|ing))\\w*( \\S+){0,8} (third[- ]part(y|ies)|(external|outside) (services?|tools?|providers?|part(y|ies)))"]
+      "words": ["(?<![\\w.@/-])ai(?!\\.\\w|@|-?\\d)", "a\\.i", "gen(erative)?[- ]?ai", "artificial intelligence", "llms?", "language models?", "machine learning", "(chat)?gpt(-?\\d\\S*)?", "claude", "copilot", "gemini", "agentic", "(autonomous|coding) agents?", "confidential\\w*(?!,? (\\S+ )?(integrity|impact|documents?|issues?|epics?|commits?|content|ci/cd|user data|data from))", "non-?disclosure", "nda", "(shar(e|ed|ing)|send|sent|upload|submit|past(e|ing)|transmit|disclos(e|ed|ing)|provid(e|ed|ing)|expos(e|ed|ing))\\w*( \\S+){0,8} (third[- ]part(y|ies)|(external|outside) (services?|tools?|providers?|part(y|ies)))"]
     },
     "automated-scanning": {
       "silence": "unclear",
@@ -50,7 +50,7 @@
     "self-xss": {"parent": "xss", "core": "not_rewarded", "words": ["self[- ]?(inflicted[- ])?xss", "self[- ]cross[- ]site[- ]scripting", "self[- ]exploitation"]},
     "dom": {"parent": "xss", "cwe": ["cwe-1321"], "words": ["dom[- ](based )?(xss|cross[- ]site[- ]scripting|clobbering|injection)", "dom clobbering", "prototype pollution", "post ?message\\w*"]},
     "html-injection": {"core": "not_rewarded", "cwe": ["capec-148", "cwe-451"], "words": ["(html|text|content) injection", "content[- ]spoof\\w*"]},
-    "csv-injection": {"core": "not_rewarded", "cwe": ["cwe-1236"], "words": ["(csv|formula|excel|spreadsheet)[- ]injection"]},
+    "csv-injection": {"core": "not_rewarded", "cwe": ["cwe-1236"], "words": ["(csv|formula|excel|spreadsheet)\\)?[- ]injection"]},
     "xss": {"cwe": ["cwe-79", "cwe-80", "cwe-83", "cwe-87", "cwe-692"], "words": ["xss", "cross[- ]?site[- ]script\\w*"]},
     "csrf-login-logout": {"parent": "csrf", "core": "not_rewarded", "words": ["(log[- ]?(in|out)|unauthenticated|anonymous)([ /]+(and|or|log[- ]?(in|out)))* ([cx]srf|cross[- ]?site request forger\\w*)", "([cx]srf|cross[- ]?site request forger\\w*)( \\S+){0,6} (log[- ]?(in|out)|(no|non|without)[- ]sensitive|harmless|unauthenticated|anonymous)"]},
     "websocket": {"parent": "csrf", "cwe": ["cwe-1385"], "words": ["web ?sockets?", "cswsh"]},

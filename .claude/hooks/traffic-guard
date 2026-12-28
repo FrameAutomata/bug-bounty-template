@@ -20,6 +20,9 @@ whom:
     old, unread or closed to testing nothing is sent and no script runs, and scanners need
     the program's permission. The user's own machines stay open.
 
+All of this also holds for a command that another one is given to run: through `sh -c`,
+$(...), tmux, a container, `nix run` or a wrapper such as strace.
+
 Exit 0 hands the call back to the permission rules; exit 2 blocks it. It reads
 the command as text, so it catches forgotten and wrong flags. It cannot see the
 requests a script makes, and it is not a sandbox against a determined bypass.
@@ -29,6 +32,8 @@ line. tools/browsers.py uses it.
 """
 
 import functools
+import glob
+import itertools
 import json
 import os
 import re
@@ -70,6 +75,13 @@ SCANNERS = {
 }
 UNSUPPORTED = {"dalfox", "sqlmap", "feroxbuster", "gobuster", "wfuzz", "nikto",
                "nmap", "masscan", "naabu"}
+# They too need the program's permission, but where it is given or no program was
+# imported, nothing here refuses them.
+OTHER_SCANNERS = {"amass", "dirb", "dirsearch", "gospider", "hakrawler", "hydra", "medusa",
+                  "rustscan", "sslscan", "testssl", "testssl.sh", "thc-hydra", "wapiti",
+                  "whatweb", "wpscan", "xsstrike", "zap", "zap-cli", "zap.sh"}
+BRUTE_FORCE = {"dirb", "dirsearch", "feroxbuster", "ffuf", "gobuster", "hydra", "medusa",
+               "thc-hydra", "wfuzz"}
 FETCHERS = {"curl", "wget", "wget2", "aria2c", "http", "https", "xh"}
 # Fetcher options whose value is the next word, so it is not mistaken for a URL.
 CURL_LETTERS = "AbcCdDeEFHKmoPQrtTuUwxXyYz"
@@ -80,7 +92,9 @@ VALUE_OPTIONS = {
         "referer", "form", "form-string", "request", "user", "proxy", "write-out",
         "max-time", "connect-timeout", "retry", "retry-delay", "max-redirs", "config",
         "dump-header", "upload-file", "cacert", "cert", "key", "resolve",
-        "connect-to", "interface", "rate", "limit-rate")},
+        "connect-to", "interface", "rate", "limit-rate", "noproxy", "ciphers", "tls13-ciphers",
+        "oauth2-bearer", "stderr", "trace", "trace-ascii", "url-query", "aws-sigv4", "range",
+        "capath", "pinnedpubkey", "hsts", "alt-svc", "etag-save", "etag-compare")},
     "wget": {"-O", "-o", "-P", "-U", "-T", "-t", "-w", "--header", "--user-agent",
              "--post-data", "--body-data", "--method"},
     "aria2c": {"-d", "-o", "-x", "-s", "-j", "--header"},
@@ -91,9 +105,20 @@ VALUE_OPTIONS["wget2"] = VALUE_OPTIONS["wget"]
 NETWORK = set(SCANNERS) | UNSUPPORTED | FETCHERS | {
     "subfinder", "gau", "interactsh-client", "nc", "ncat", "netcat", "telnet",
     "ssh", "scp", "sftp", "socat", "dig", "host", "nslookup", "ping", "whois"}
-WRAPPERS = {"env", "sudo", "doas", "nohup", "nice", "ionice", "time", "timeout",
-            "stdbuf", "setsid", "command", "exec", "xargs", "parallel", "watch",
-            "flock", "chronic"}
+# Others that connect to a host they are given.
+CONNECTS = NETWORK | {
+    "elinks", "ftp", "gnutls-cli", "grpcurl", "ldapsearch", "lftp", "links", "lynx", "mtr",
+    "mysql", "openssl", "ping6", "psql", "redis-cli", "rsync", "smbclient", "tracepath",
+    "traceroute", "w3m", "websocat", "wscat"}
+# These also do something of their own, such as `strace -o file`.
+LAUNCHERS = {"busybox", "strace", "systemd-run", "taskset", "unbuffer"}
+WRAPPERS = LAUNCHERS | {
+    "env", "sudo", "doas", "nohup", "nice", "ionice", "time", "timeout",
+    "stdbuf", "setsid", "command", "exec", "xargs", "parallel", "watch",
+    "flock", "chronic"}
+CONTAINERS = {"docker", "podman", "nerdctl"}
+# A command that these start runs elsewhere, so a `cd` in it changes nothing here.
+CARRIERS = CONTAINERS | {"screen", "tmux"}
 # Wrapper options whose value is the next word, so it is not mistaken for the
 # command being wrapped.
 WRAPPER_VALUES = {
@@ -101,7 +126,14 @@ WRAPPER_VALUES = {
     "sudo": {"-u", "-g", "-C", "-p"}, "doas": {"-u", "-C"},
     "env": {"-u", "-C", "-S"}, "timeout": {"-s", "-k", "--signal", "--kill-after"},
     "nice": {"-n"}, "ionice": {"-c", "-n"}, "stdbuf": {"-i", "-o", "-e"},
-    "watch": {"-n"}, "flock": {"-w", "-E"}, "parallel": {"-j", "-P"},
+    "watch": {"-n", "--interval"}, "flock": {"-w", "-E"}, "parallel": {"-j", "-P", "-a"},
+    "strace": {"-o", "-e", "-p", "-s", "-u", "-P", "-S", "-a", "-E", "-I", "-b", "-O", "-X"},
+    "systemd-run": {"-u", "-p", "-E", "-M", "-H", "--unit", "--property", "--setenv"},
+    "tmux": {"-s", "-t", "-n", "-c", "-x", "-y", "-F", "-e", "-L", "-S", "-f"},
+    "screen": {"-S", "-t", "-r", "-x", "-p", "-h", "-c", "-s", "-T", "-e"},
+    **dict.fromkeys(CONTAINERS, {
+        "--name", "-h", "--hostname", "--net", "--network", "--pid", "--ipc", "--userns",
+        "-e", "--env", "-v", "--volume", "-w", "--workdir", "-u", "--user", "-l", "--label"}),
     **dict.fromkeys(("uv", "uvx"), {"--with", "--with-requirements", "--from",
                                     "--python", "-p", "--project", "--directory"}),
     "pipx": {"--spec", "--python"},
@@ -124,7 +156,7 @@ TEXT_ONLY = LEAVES_FILES | {
     "sha256sum", "shift", "sort", "stat", "tac", "tee", "touch", "tr", "tree", "type",
     "uniq", "unset", "wait", "which",
     "declare", "du", "gunzip", "gzip", "iconv", "od", "readonly", "sha1sum", "strings",
-    "tar", "typeset", "unzip", "xxd", "zcat", "zgrep", "zip"}
+    "tar", "typeset", "unzip", "until", "while", "xxd", "zcat", "zgrep", "zip"}
 GIT_REMOTE = {"archive", "clone", "fetch", "ls-remote", "pull", "push", "remote",
               "submodule"}
 # To these, a name like `example.com` is a package, not a host.
@@ -134,6 +166,8 @@ PACKAGE_TOOLS = {"bundle", "composer", "gem", "npm", "npx", "pip", "pip3", "pipx
 SELF_CONNECTS = re.compile(r"/dev/(tcp|udp)/|/inet[46]?/|\bsystem\s*\(|\|\s*getline")
 # They list the hosts under a domain.
 ENUMERATORS = {"subfinder", "gau"}
+# While testing is stopped, these may contact the user's own machines only.
+SENDERS = FETCHERS | set(SCANNERS) | UNSUPPORTED | OTHER_SCANNERS | ENUMERATORS
 # A name with a dot in it. What a variable in braces or a wildcard stands for is left
 # out, so `${x}.example.com` and `*.example.com` both give `.example.com`.
 # Without the first part, a long word with no dot would take minutes.
@@ -141,44 +175,61 @@ HOST_NAME = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)+")
 # An argument that is an address as a whole: user@host:22, https://host/path, host:dir.
 ADDRESS = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*://)?(?:[^@/\s]*@)?([\w-]+(?:\.[\w-]+)+)\.?"
                      r"(?::[^/\s]*)?(?:[/?#].*)?")
-KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "{", "}"}
-INTERPRETER = re.compile(r"^(python[0-9.]*|node|deno|bun|ruby|perl|php)$")
+KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "{", "}", "function",
+            "coproc"}
+LOOPS = {"for", "until", "while"}
+INTERPRETER = re.compile(r"^(i?python[0-9.]*|node|deno|bun|ruby|perl|php|lua|tsx|ts-node)$")
 MENTIONS_TRAFFIC = re.compile(
     r"\b(%s)\b" % "|".join(sorted(set(SCANNERS) | UNSUPPORTED | FETCHERS)))
 # The arguments that hold an address by their name; scope-guard has the same list.
 ADDRESS_KEYS = {"url", "urls", "uri", "href", "host", "hostname", "domain", "domains",
                 "target"}
-# Tools that fetch on their own, past Burp and its header rules.
+# Tools that fetch on their own, past Burp and its header rules: the browsers that scope-guard
+# knows, without those that tools/browsers.py starts.
 UNPROXIED = re.compile(
-    r"WebFetch|mcp__(claude-in-chrome|playwright)__.*|mcp__.*[Ff]irecrawl.*__.*")
+    r"WebFetch|mcp__(?!(firefox(-[bc])?|chromium)__)"
+    r"(playwright|[Cc]laude[-_](in[-_][Cc]hrome|[Bb]rowser|[Pp]review)|computer-use|remote-devices"
+    r"|.*([Ff]irecrawl|evaluate|navigat|browser|devtools|puppeteer|selenium)).*")
+# What tools/browsers.py writes down about the Burp and the browsers it started.
+RECORDS = os.path.join(os.path.realpath(os.environ.get("XDG_DATA_HOME")
+                                        or os.path.expanduser("~/.local/share")), "bug-bounty")
 # Paths from the project folder. Names that recon also uses count only at its top.
 PROTECTED = re.compile(
     r"(^|/)(scope\.txt|rate-limit\.txt|program\.md|closed-domains\.txt)$"
     r"|(^|/)\.claude(/(hooks|agents|settings[^/]*\.json)(/|$)|/?$)"
     r"|(^|/)opencode\.jsonc?$|(^|/)\.opencode(/|$)"  # OpenCode's side of the guards
-    r"|^(paths|repos)\.txt$|^rules(/|$)|^/var/lib/bounty-(scope|decisions)(/|$)"
-    r"|^tools(/(bounty_scope|check-scope|sync-program|program-rules)(/|$)|$)")
+    r"|^(paths|repos)\.txt$|^/var/lib/bounty-(scope|decisions)(/|$)"
+    r"|^tools(/(bounty_scope|browsers\.py|check-scope|sync-program|program-rules)(/|$)|$)"
+    rf"|^{re.escape(RECORDS)}/(burp-[^/]*|[^/]+/(started-[^/]*|config))\.json$")
 # The same files, as a program's source may name them.
 PROTECTED_NAME = re.compile(
     r"scope\.txt|rate-limit\.txt|program\.md|non-target-hosts\.txt|closed-domains\.txt"
     r"|\.claude/(hooks|agents|settings)|opencode\.jsonc?|\.opencode\b"
-    r"|(scope|traffic|path)-guard|(?<![\w-])(paths|repos)\.txt|(?<![\w/-])(\./)?rules/"
-    r"|bounty-(scope|decisions)|tools/(bounty_scope|check-scope|sync-program|program-rules)")
+    r"|(scope|traffic|path)-guard|(?<![\w-])(paths|repos)\.txt"
+    r"|bounty-(scope|decisions)"
+    r"|tools/(bounty_scope|browsers\.py|check-scope|sync-program|program-rules)"
+    r"|bug-bounty/(burp-|[^/\s]+/(started-|config))[^/\s]*\.json")
+# In an imported folder, the link to its rules.
+RULES = re.compile(r"^rules(/|$)")
+RULES_NAME = re.compile(r"(?<![\w/-])(\./)?rules/")
 # What keeps working while testing is stopped: the project's own tools, by path, and the
 # commands that show or renew the rules.
 RULE_COMMANDS = {"check-scope", "sync-program", "program-rules"}
-OWN_TOOLS = re.compile(r"tools/([^/]+\.py|check-scope|sync-program|program-rules)"
+OWN_TOOLS = re.compile(r"tools/(browsers\.py|check-scope|sync-program|program-rules)"
                        r"|\.claude/hooks/[^/]+|/run/current-system/sw/bin/"
                        r"(check-scope|sync-program|program-rules)")
 SYSTEM_FOLDERS = re.compile(r"/(bin|usr|opt|nix/store|etc/profiles|run/(current-system|wrappers))/")
 # They run what a file of the project says.
-RUNNERS = {"make", "just", "npm", "npx", "pnpm", "yarn", "bunx", "go", "cargo"}
+RUNNERS = {"make", "just", "npm", "npx", "pnpm", "yarn", "bunx", "go", "cargo", "poetry",
+           "pytest", "java", "expect", "ksh", "fish", "at", "batch", "crontab"}
+SCRIPT = re.compile(r"\.(py|sh|js|ts|rb|pl|php)$")
+# Their arguments are text, a package, or the name of something that already runs.
+NAMES_ONLY = {"gh", "glab", "nix", "pkill", "killall", "pgrep"}
 # Agents. One started from here may stand where no guard runs, or be told to load none.
 AGENTS = {"claude", "claude-code", "opencode", "opencode-ai", "codex", "gemini",
           "gemini-cli", "aider", "goose", "amp", "crush", "cursor-agent"}
 AGENT_SUBCOMMANDS = {"auth", "doctor", "mcp", "models", "plugin", "stats", "update",
                      "upgrade"}
-CONTAINERS = {"docker", "podman", "nerdctl"}
 
 
 def block(message):
@@ -191,9 +242,11 @@ def tool_name(word):
 
 
 class Stage:
-    def __init__(self, words, redirects, separator):
+    def __init__(self, words, redirects, separator, inner=()):
         self.words, self.redirects = words, redirects
         self.separator = separator
+        self.group = False  # the separator follows the ( ) or { } that this one ends
+        self.inner = inner  # the texts between backticks in double quotes
 
 
 class Command:
@@ -203,8 +256,9 @@ class Command:
         self.word = word  # the name as it was written, with its folder
 
 
-def strip_heredocs(text):
-    """Drop here-document bodies, which are data, unless a shell reads them."""
+def strip_heredocs(text, live=None):
+    """Drop here-document bodies, which are data, unless a shell reads them. Those in which
+    the shell still runs each $(...) are put in the list `live`."""
     lines, kept, i = text.split("\n"), [], 0
     while i < len(lines):
         line = lines[i]
@@ -217,14 +271,35 @@ def strip_heredocs(text):
                 continue  # no closing line: `1<<n`, or a `<<` inside quotes
             if re.search(r"(^|[\s;&|(/])(ba|z|da)?sh\b", line):
                 kept.extend(lines[i:end])
+            elif live is not None and not match.group(1):
+                live.append("\n".join(lines[i:end]))
             i = end + 1
     return "\n".join(kept)
 
 
+def closing(text, i):
+    """Index after the `)` that ends the `$(` before i. The quotes in it are its own."""
+    depth, quoted = 1, False
+    while depth:
+        char = text[i]
+        if char == "\\":
+            i += 1
+        elif text[i:i + 2] == "$(" and quoted:
+            i = closing(text, i + 2) - 1
+        elif char == '"':
+            quoted = not quoted
+        elif char == "'" and not quoted:
+            i = text.index("'", i + 1)
+        elif char in "()" and not quoted:
+            depth += 1 if char == "(" else -1
+        i += 1
+    return i
+
+
 def stages(text):
     """Split a shell command into pipeline stages, honouring quotes."""
-    found, words, redirects = [], [], []
-    word, operator = None, None
+    found, words, redirects, inner = [], [], [], []
+    word, operator, backtick = None, None, False
     i, length = 0, len(text)
 
     def end_word():
@@ -239,13 +314,14 @@ def stages(text):
         word = None
 
     def end_stage(separator):
-        nonlocal words, redirects
+        nonlocal words, redirects, inner
         end_word()
-        if words or redirects:
-            found.append(Stage(words, redirects, separator))
-        elif separator == "|" and found:
+        if redirects or words and not (words == ["}"] and separator == "&" and found):
+            found.append(Stage(words, redirects, separator, inner))
+        elif found and separator in ("|", "&") and found[-1].separator != "|":
             found[-1].separator = separator  # `(cat list) | httpx`
-        words, redirects = [], []
+            found[-1].group = True
+        words, redirects, inner = [], [], []
 
     while i < length:
         char = text[i]
@@ -256,11 +332,16 @@ def stages(text):
         elif char == '"':
             end, quoted = i + 1, []
             while text[end] != '"':
+                if text[end:end + 2] == "$(":
+                    start, end = end, closing(text, end + 2)
+                    quoted.append(text[start:end])
+                    continue
                 if text[end] == "\\" and text[end + 1] in '"\\$`':
                     end += 1
                 quoted.append(text[end])
                 end += 1
             word = (word or "") + "".join(quoted)
+            inner += re.findall(r"(?<!\\)`([^`]*)`", text[i + 1:end])
             i = end + 1
         elif char == "\\":
             if i + 1 < length and text[i + 1] != "\n":
@@ -270,17 +351,24 @@ def stages(text):
             end = text.find("\n", i)
             i = length if end < 0 else end
         elif char in "<>" or text[i:i + 2] == "&>":
-            if word is not None and word.isdigit():
+            if word is not None and re.fullmatch(r"\d+|\{\w+\}", word):  # `2>x`, `{fd}>x`
                 word = None
             end_word()
             match = re.compile(r"[<>&|]+").match(text, i)
             operator, i = match.group(), match.end()
+            if text[i:i + 1] == "(":  # `<(command)`: the command is no file
+                redirects.append((operator, "("))
+                operator = None
         elif char in " \t\r":
             end_word()
             i += 1
         elif char in ";&|()`\n":
             pair = text[i:i + 2]
             separator = pair if pair in ("||", "&&", ";;") else char
+            if char == "`":
+                backtick = not backtick
+                if backtick and not operator:  # an argument that nobody can see here
+                    word = (word or "") + char
             end_stage(separator)
             i += len(separator)
         else:
@@ -290,15 +378,23 @@ def stages(text):
     return found
 
 
+def takes_value(wrapper, option):
+    """True when the next word is the value of this option, also of the last in `-dmS`."""
+    values = WRAPPER_VALUES.get(wrapper, ())
+    return option in values or (re.fullmatch(r"-[A-Za-z]{2,}", option) is not None
+                                and "-" + option[-1] in values)
+
+
 def wrapped(wrapper, words, i):
     """Index of the command that `wrapper`, whose options start at i, runs."""
     positional = 1 if wrapper == "flock" else 0
     while i < len(words):
         word = words[i]
         if word.startswith("-"):
-            i += 2 if word in WRAPPER_VALUES.get(wrapper, ()) else 1
+            i += 2 if takes_value(wrapper, word) else 1
         elif re.match(r"[A-Za-z_]\w*=", word) or (
-                wrapper == "timeout" and re.fullmatch(r"\d+(\.\d+)?[smhd]?", word)):
+                wrapper == "timeout" and re.fullmatch(r"\d+(\.\d+)?[smhd]?", word)) or (
+                wrapper == "taskset" and re.fullmatch(r"0x[0-9a-f]+|\d[\d,:-]*", word)):
             i += 1
         elif positional:
             positional -= 1
@@ -310,13 +406,13 @@ def wrapped(wrapper, words, i):
 
 def launched(name, words, i):
     """Index of the command that `nix develop -c`, `nix shell -c`, `direnv exec`,
-    `uvx`, `uv run` or `pipx run` starts, or past the end when there is none."""
+    `uvx`, `uv run`, `pipx run` or `poetry run` starts, or past the end when there is none."""
     rest = words[i + 1:]
     if name == "direnv" and rest[:1] == ["exec"]:
         return i + 3
     if name == "uvx":
         return wrapped(name, words, i + 1)
-    if name in ("uv", "pipx") and "run" in rest[:2]:
+    if name in ("uv", "pipx", "poetry") and "run" in rest[:2]:
         return wrapped(name, words, i + 2 + rest.index("run"))
     if name == "nix" and {"develop", "shell"} & set(rest):
         for j, arg in enumerate(rest):
@@ -325,26 +421,78 @@ def launched(name, words, i):
     return len(words)
 
 
+def names_tool(word):
+    name = tool_name(word)
+    return (name in CONNECTS | OTHER_SCANNERS | SHELLS | WRAPPERS
+            or INTERPRETER.match(name) is not None)
+
+
+def told(text, wrappers, depth):
+    """The commands in a text that another command hands to a shell."""
+    try:
+        return commands(text, depth + 1, wrappers)
+    except (ValueError, IndexError):
+        return [Command("?", [], Stage([], [], ""), wrappers, text)]
+
+
+def carried(name, args, stage, wrappers, depth):
+    """What tmux, screen or a container is given to run: each argument of several words, and
+    all that follows the first one that names a tool. An image may have the tool's name."""
+    result, wrappers = [], wrappers + [name]
+    for i, arg in enumerate(args):
+        tool = tool_name(arg).split(":")[0]
+        if i and takes_value(name, args[i - 1]):
+            continue
+        if re.search(r"\s", arg):
+            result += told(arg, wrappers, depth)
+        elif names_tool(tool):
+            return result + resolve([tool, *args[i + 1:]], stage, wrappers, depth + 1)
+    return result
+
+
+def nix_run(args):
+    """(name, arguments, flake) of what `nix run nixpkgs#nuclei -- <args>` starts."""
+    rest = args[args.index("run") + 1:]
+    end = rest.index("--") if "--" in rest else len(rest)
+    words = [w for w in rest[:end] if not w.startswith("-")] or ["."]
+    flake = next((w for w in words if "#" in w), words[0])
+    given = rest[end + 1:] or words[words.index(flake) + 1:]
+    if "#" in flake:
+        return tool_name(flake.rpartition("#")[2].rpartition(".")[2]), given, flake
+    for part in re.split(r"[:/?]", flake):  # github:owner/tool/v1
+        if names_tool(part):
+            return part, given, flake
+    return "nix", args, flake
+
+
 def resolve(words, stage, wrappers, depth):
     """What the argv `words` runs: its own command, after any that it starts."""
     if depth > 4:
         block("commands are nested too deeply to check")
-    i, name = 0, tool_name(words[0])
+    i, name, result = 0, tool_name(words[0]), []
     while not (name == "command" and {"-v", "-V"} & set(words)):
         j = (wrapped(name, words, i + 1) if name in WRAPPERS
              else launched(name, words, i))
         if j >= len(words):
             break
+        if name in LAUNCHERS:
+            result.append(Command(name, words[i + 1:], stage, wrappers))
         wrappers = wrappers + [name]
+        if name in ("watch", "parallel") and re.search(r"\s", words[j]):
+            result += told(" ".join(words[j:]), wrappers, depth)
+        if name == "watch":  # a loop with a pause, of 2 s when it is given none
+            pauses = re.findall(r"\d*\.?\d+", " ".join(words[i + 1:j])) or ["2"]
+            bare = Stage([], [], "")
+            return [Command("while", [], bare, []), *result,
+                    *resolve(words[j:], stage, wrappers, depth + 1),
+                    Command("sleep", [min(pauses, key=float)], bare, []),
+                    Command("done", [], bare, [])]
         i, name = j, tool_name(words[j])
-    args = words[i + 1:]
+    word, args = words[i], words[i + 1:]
     if name == "nix" and "run" in args:
-        # `nix run nixpkgs#nuclei -- <args>` runs what follows the `#`.
-        package = next((w for w in args[args.index("run") + 1:] if "#" in w), None)
-        if package:
-            name = tool_name(package.rpartition("#")[2].rpartition(".")[2])
-            args = args[args.index("--") + 1:] if "--" in args else []
-    result = []
+        name, args, flake = nix_run(args)
+        if flake.startswith((".", "/", "path:")):
+            word = flake
     if name == "find":
         for j, arg in enumerate(args[:-1]):
             if arg in ("-exec", "-execdir"):
@@ -352,39 +500,66 @@ def resolve(words, stage, wrappers, depth):
     elif name == "nix-shell":
         for j, arg in enumerate(args[:-1]):
             if arg in ("--run", "--command"):
-                result += commands(args[j + 1], depth + 1)
-    elif name in SHELLS:
+                result += commands(args[j + 1], depth + 1, wrappers)
+    elif name in SHELLS or name in ("ksh", "fish", "script"):
         for j, arg in enumerate(args[:-1]):
             if re.fullmatch(r"-[a-z]*c[a-z]*", arg):
-                result += commands(args[j + 1], depth + 1)
+                result += commands(args[j + 1], depth + 1, wrappers)
                 break
     elif name == "eval":
-        result += commands(" ".join(args), depth + 1)
-    result.append(Command(name, args, stage, wrappers, words[i]))
+        result += commands(" ".join(args), depth + 1, wrappers)
+    elif name in ("trap", "alias"):  # trap 'command' EXIT, alias x='command'
+        for arg in args:
+            if re.search(r"\s", arg):
+                result += told(arg.partition("=")[2] if name == "alias" else arg, wrappers, depth)
+    elif name in ("tmux", "screen"):
+        result += carried(name, args, stage, wrappers, depth)
+    elif name in CONTAINERS and {"run", "exec", "create"} & set(args[:3]):
+        start = next(j for j, arg in enumerate(args) if arg in ("run", "exec", "create"))
+        result += carried(name, args[start + 1:], stage, wrappers, depth)
+    elif INTERPRETER.match(name) and "-m" in args[:-1] and names_tool(args[args.index("-m") + 1]):
+        result += resolve(args[args.index("-m") + 1:], stage, wrappers, depth + 1)
+    result.append(Command(name, args, stage, wrappers, word))
     return result
 
 
-def commands(text, depth=0):
-    """Every command in a shell line, looking through wrappers and `sh -c`."""
-    result = []
-    for stage in stages(strip_heredocs(text)):
-        words, i, wrappers = stage.words, 0, []
+def commands(text, depth=0, outer=()):
+    """Every command in a shell line, looking through wrappers and `sh -c`. `outer` holds
+    the wrappers around the line itself."""
+    result, live = [], []
+    for stage in stages(strip_heredocs(text, live)):
+        words, i = stage.words, 0
         while i < len(words) and (words[i] in KEYWORDS
                                   or re.match(r"[A-Za-z_]\w*\+?=", words[i])):
-            if words[i] in ("while", "until"):
-                wrappers.append("loop")
-            i += 1
-        for word in words:
+            if words[i] in LOOPS | {"function", "coproc"}:
+                result.append(Command(words[i], [], stage, []))
+            named = (words[i] == "function"
+                     or words[i] == "coproc" and words[i + 2:i + 3] == ["{"])
+            i += 2 if named else 1
+        for word in words + [target for _, target in stage.redirects]:
             inner = re.search(r"\$\((.*)\)", word, re.S)
             if inner:
-                result += commands(inner.group(1), depth + 1)
-        if i >= len(words):
-            if stage.redirects or wrappers:
-                result.append(Command("", [], stage, wrappers))
-            continue
-        if tool_name(words[i]) == "for":
-            wrappers.append("loop")
-        result += resolve(words[i:], stage, wrappers, depth)
+                result += commands(inner.group(1), depth + 1, outer)
+        own = resolve(words[i:], stage, list(outer), depth) if i < len(words) else []
+        if not own and stage.redirects:
+            own.append(Command("", [], stage, []))
+        for body in stage.inner:
+            if len(body.split()) > 1:  # one word is a name in a message
+                result += unknown(told(body, outer, depth), own)
+        result += own
+    for body in live:
+        result += unknown(substituted(body), [])
+    return result
+
+
+def unknown(found, known):
+    """The commands in `found` once each, without those in `known`: one command can be seen
+    in two ways, as in sh -c "`x`"."""
+    seen, result = [(c.name, c.args) for c in known], []
+    for command in found:
+        if (command.name, command.args) not in seen:
+            seen.append((command.name, command.args))
+            result.append(command)
     return result
 
 
@@ -404,8 +579,10 @@ def informational(command):
     """True for calls that only print help, a version or a template check."""
     names = {name for name, _ in flags(command.args)}
     asks = {"help", "version", "hc", "health-check"}
-    # To xh and HTTPie, -h is --headers and the request still goes out.
-    if command.name not in ("http", "https", "xh"):
+    # Before other words, -h can be the value of an option. To xh and HTTPie it is
+    # --headers, and to nikto --host: the request still goes out.
+    if (command.args[-1:] in (["-h"], ["--h"])
+            and command.name not in ("http", "https", "xh", "nikto")):
         asks.add("h")
     if names & asks:
         return True
@@ -528,18 +705,7 @@ def check_burp(request, project):
     if "targetHostname" not in request:
         return
     sent = burp_request_headers(request)
-    if closed_rules(project)[0]:
-        # A shared server picks the site by the name in the request, not by the address
-        # it was reached at.
-        lines = [v for n, v in sent if n == "host"]
-        lines += [str(v) for n, v in request.get("pseudoHeaders", {}).items()
-                  if n.lower() == ":authority"]
-        lines += re.findall(r"\A\s*\S+\s+\w+://([^/\s]+)", request.get("content", ""))
-        refuse_closed(set(), {n.lower() for v in lines for n in HOST_NAME.findall(v)}, project)
-    needed = required_headers(project)
-    if not needed:
-        return
-    for name, value in needed:
+    for name, value in required_headers(project):
         if {v for n, v in sent if n == name.lower()} != {value}:
             block(f"the program requires a header on every request: put "
                   f"'{name}: {value}' in this one's headers, once")
@@ -612,7 +778,7 @@ class Context:
     def __init__(self, text, found, project, cwd):
         self.text, self.commands = text, found
         self.project, self.cwd = project, cwd
-        self.loop = any("loop" in c.wrappers for c in found)
+        self.loop = any(c.name in LOOPS for c in found)
 
     def path(self, value):
         return os.path.normpath(os.path.join(self.cwd, os.path.expanduser(value)))
@@ -626,7 +792,7 @@ class Context:
             block(f"{value}: give an absolute path when the command changes directory")
         path = self.path(value)
         if (self.loop
-                or any(c.name not in LEAVES_FILES
+                or any(c.name not in LEAVES_FILES | LAUNCHERS
                        for c in self.commands[:self.commands.index(reader)])
                 or any(self.path(w) == path for w in self.writes())):
             block(f"{value} could change before it is read. Write the {what} first, "
@@ -685,9 +851,10 @@ def check_ffuf(command, context):
 
 
 def any_in_scope(targets, project):
-    """True when one of these may be an address that scope.txt allows. Text with
-    spaces is no address."""
+    """True when one of these may be an address that scope.txt allows, or holds one as in
+    host/x?to=https://other. Text with spaces is no address."""
     targets = [t for t in targets if not re.search(r"\s", t)]
+    targets += [t.partition("://")[2] for t in targets if "://" in t]
     return len(scope_rejects(targets, project, "--filter-hosts")) < len(targets)
 
 
@@ -818,22 +985,88 @@ def check_fetcher(command, context):
     if name == "curl" and any(a.startswith("--parallel") or
                               re.fullmatch(r"-[A-Za-z0-9#]*Z[A-Za-z0-9#]*", a) for a in args):
         block("parallel curl ignores the rate limit")
+    asked = fetched(command)
     if any(re.search(r"\{-?\d+\.\.-?\d+", a) or
-           ("://" in a and re.search(r"\[(\d+-\d+|[A-Za-z]-[A-Za-z])(:\d+)?\]", a))
+           (("://" in a or a in asked)
+            and re.search(r"\[(\d+-\d+|[A-Za-z]-[A-Za-z])(:\d+)?\]", a))
            for a in args):
         block("a URL range sends bulk requests. Test single IDs, from your own accounts.")
     if name.startswith("wget") and {"-r", "-m", "--recursive", "--mirror"} & set(args):
         block("recursive wget follows links out of scope; use katana")
+    if name in ("wget", "wget2", "aria2c") and any(
+            re.match(r"-i|--input-file", a) for a in args):
+        block(f"{name} -i sends a whole list without a pause; use a loop with a sleep")
     if {"xargs", "parallel"} & set(command.wrappers):
         block(f"{name} under xargs or parallel is unpaced; use a loop with a sleep")
+
+
+def requests(command):
+    """How many requests a fetcher sends: one for each address."""
+    if command.name in ("http", "https", "xh"):  # one address, then fields
+        return 1
+    return max(1, sum(bool(re.search(r"[./:$`]", a)) for a in fetched(command)))
+
+
+def pause(command, found):
+    """The seconds that a `sleep` holds up what follows it."""
+    value = command.args[0].rstrip("s") if command.name == "sleep" and command.args else ""
+    if not re.fullmatch(r"\d*\.?\d+", value) or in_background(command, found, ("|", "&&", "||")):
+        return 0
+    return float(value)
+
+
+def in_background(command, found, joints=("|",)):
+    """True when what this command is joined to ends in `&`, by default its pipeline."""
+    i = found.index(command)
+    while found[i].stage.separator in joints and i + 1 < len(found):
+        i += 1
+    return found[i].stage.separator == "&"
+
+
+def check_pace(fetchers, context):
+    """In a loop, each request needs a pause of its own in that same loop. Outside of one, a
+    few may follow each other, and as many as the rate may start at once."""
+    if not fetchers:
+        return
+    loops, inside, count = [], [0], 0  # the number of the innermost loop around each command
+    for command in context.commands:
+        if command.name in LOOPS:
+            count += 1
+            inside.append(count)
+        loops.append(inside[-1])
+        if command.name == "done" and len(inside) > 1:
+            inside.pop()
+        # A pause in there holds up nothing outside of it.
+        if inside[-1] and command.stage.separator == "&" and (
+                command.stage.group or command.name in SHELLS | {"done"}):
+            block("a group, a shell or a loop that a loop starts in the background sends beside "
+                  "the others. Leave out the `&`.")
+    placed = list(zip(context.commands, loops))
+
     if context.loop:
         limit = read_limit(context.project)
-        start = next(i for i, c in enumerate(context.commands) if "loop" in c.wrappers)
-        ends = [i for i, c in enumerate(context.commands) if c.name == "done"]
-        body = context.commands[start:ends[-1] if ends else None]
-        pauses = [c.args[0].rstrip("s") for c in body if c.name == "sleep" and c.args]
-        if not any(re.fullmatch(r"\d*\.?\d+", p) and float(p) >= 1 / limit for p in pauses):
-            block(f"a loop of requests needs a sleep of at least {1 / limit:g} s")
+        for loop in {n for c, n in placed if c in fetchers}:
+            sent = sum(requests(c) for c, n in placed if c in fetchers and n == loop) if loop else 1
+            # A function's body stands outside the loop that calls it.
+            pauses = [pause(c, context.commands) for c, n in placed if (n == loop if loop else n)]
+            if sum(p for p in pauses if p >= 1 / limit) + 1e-9 < sent / limit:
+                block(f"a loop of requests needs a sleep of at least {sent / limit:g} s inside "
+                      f"that loop, {1 / limit:g} s for each request")
+
+    alone = [c for c, n in placed if c in fetchers and not n]
+    at_once = any(in_background(c, context.commands) for c in alone)
+    if sum(map(requests, alone)) <= (1 if at_once else 10):
+        return
+    limit = read_limit(context.project)
+    most, row = limit if at_once else 10, 0
+    for command, loop in placed:
+        if command in alone:
+            row += requests(command)
+        elif not loop:
+            row = max(0, row - pause(command, context.commands) * limit)
+        if row > most:
+            block(f"more than {most} requests in a row need pauses: put a sleep of "
+                  f"{1 / limit:g} s after each one")
 
 
 def heredocs(text):
@@ -857,14 +1090,31 @@ def standing(found, folder):
     """Each command with the folder that the shell stands in, from the project."""
     for command in found:
         yield command, folder
-        if command.name in ("cd", "pushd"):
+        apart = (CARRIERS | LAUNCHERS) & set(command.wrappers)
+        if command.name in ("cd", "pushd") and not apart:
             plain = [a for a in command.args if not a.startswith("-")]
             folder = os.path.join(folder, os.path.expanduser(plain[0] if plain else "~"))
+
+
+def values_given(text):
+    """(name, value) for each variable that the text sets, and for each word of a `for`."""
+    found = []
+    for stage in stages(strip_heredocs(text)):
+        words = [w for w in stage.words if w not in KEYWORDS | {"declare", "export", "local"}]
+        if words[:1] == ["for"]:
+            found += [(words[1], word) for word in words[3:]]
+        for word in words:
+            value = re.fullmatch(r"([A-Za-z_]\w*)\+?=(.*)", word, re.S)
+            if not value:
+                break
+            found.append(value.groups())
+    return found
 
 
 def places(value, folder, project):
     """Where `value`, written in `folder`, lies from the project: as it is written, and
     with the links to its folder followed."""
+    value = re.sub(r"^\$(HOME\b|\{HOME\})", "~", value)
     value = re.sub(r"\$(PWD\b|\{PWD\})", ".", os.path.expanduser(value))
     path = os.path.normpath(os.path.join(project, folder, value))
     real = os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
@@ -872,13 +1122,67 @@ def places(value, folder, project):
             for p in (path, real)]
 
 
+def files_named(target, given, folder, project):
+    """The places of all that `target` can stand for: with the values in `given` for its
+    variables, and with what its wildcards match now."""
+    found = [target]
+    for name, value in reversed(given):
+        variable = re.compile(rf"\$({name}\b|\{{{name}\}})")
+        if len(found) < 1000:
+            found += [variable.sub(lambda _: value, f) for f in found if variable.search(f)]
+    found = [place for f in found for place in places(f, folder, project)]
+    return found + [place for f in found if re.search(r"[*?[]", f)
+                    for match in glob.glob(os.path.join(project, f))
+                    for place in places(match, "", project)]
+
+
+def check_undo(args, folder, project):
+    """Refuse a git command for the whole folder that throws away what the user wrote to a
+    rule file. One that names such a file is refused by the name."""
+    while args[:1] and args[0].startswith("-"):  # git's own options come before the subcommand
+        if args[0] == "-C":
+            folder = places(args[1], folder, project)[0] if args[1:] else folder
+        args = args[2 if args[0] in ("-C", "-c", "--git-dir", "--work-tree") else 1:]
+    here = os.path.join(project, folder)  # a clone in the project has files of its own
+    plain = [a for i, a in enumerate(args)
+             if not a.startswith("-") and args[max(i - 1, 0)] not in ("-m", "--message")]
+    reset = plain[:1] == ["reset"] and "--hard" in args
+    stash = reset or plain[:1] == ["stash"] and plain[1:2] in ([], ["push"], ["save"])
+    if stash:
+        whole = reset or plain[1:2] != ["push"] or not plain[2:]
+    else:
+        whole = (plain[:1] in (["checkout"], ["restore"])
+                 and not {"--staged", "-S"} & set(args)
+                 and project in [p for a in plain[1:] for p in places(a, folder, project)])
+    if not whole:
+        return
+    run = subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "status",
+                          "--porcelain", "--untracked-files=no"],
+                         cwd=here if os.path.isdir(here) else project,
+                         capture_output=True, text=True, timeout=20)
+    # Two letters for each file: what the index changes, and what the folder changes.
+    changed = [line[3:] for line in run.stdout.splitlines() if stash or line[1] != " "]
+    lost = [path for path in changed if PROTECTED.search(path)]
+    if lost:
+        block(f"{lost[0]} has changes that are not committed, and this would undo them. Name "
+              "the files that you mean, or ask the user.")
+
+
 def check_protected(found, folder, text, project):
+    # A folder that was never imported may have its own rules/.
+    imported = program(project)["rules"] is not None or program(project)["stop"] != ""
+    if "$(pwd)" in text:  # unquoted, its brackets would end the command
+        text = text.replace("$(pwd)", "$PWD")
+        found = commands(text)
+    given = values_given(text) if "$" in text else []
+    searched = None  # the stage of a `find` that writes to what it finds
     for i, (command, folder) in enumerate(standing(found, folder)):
         name, args = command.name, command.args
         targets = [t for op, t in command.stage.redirects if ">" in op]
         plain = [a for a in args if not a.startswith("-")]
         if INTERPRETER.match(name):
-            if PROTECTED_NAME.search(inline_code(command, found[:i], text)):
+            code = inline_code(command, found[:i], text)
+            if PROTECTED_NAME.search(code) or imported and RULES_NAME.search(code):
                 block("scope.txt, paths.txt, rate-limit.txt, program.md, rules/, and the guards "
                       "with their settings are the user's to change. To read one, use cat or "
                       "grep.")
@@ -897,16 +1201,34 @@ def check_protected(found, folder, text, project):
                     "patch", "ed", "ex"):
             targets += plain
         elif name in ("cp", "ln", "install", "rsync"):
-            targets += plain[-1:]
-        elif name == "sed" and any(re.match(r"-[A-Za-z]*i|--in-place", a) for a in args):
+            into = [v for n, v in flags(args) if n in ("t", "target-directory")] or plain[-1:]
+            # Copied into the project's own folder or the records, a file keeps its name.
+            targets += into + [os.path.join(i, os.path.basename(a)) for i in into for a in plain
+                               for place in places(i, folder, project)
+                               if place == project or place.startswith((RECORDS, "tools"))]
+        elif name in ("sed", "yq") and any(re.match(r"-[A-Za-z]*i|--in-?place", a) for a in args):
             targets += plain
-        elif name == "find" and "-delete" in args:
+        elif name in ("awk", "gawk") and "inplace" in args:
             targets += plain
-        elif name == "git" and {"checkout", "restore", "reset", "rm", "mv", "clean"} & set(args):
+        elif name == "find" and ("-delete" in args or command.stage is searched):
+            starts = list(itertools.takewhile(lambda a: not a.startswith("-"), args)) or ["."]
+            targets += [os.path.join(start, a) if re.search(r"[*?[]", a) else a
+                        for a in plain for start in starts]
+        elif name == "git" and {"checkout", "restore", "reset", "rm", "mv", "clean",
+                                "stash"} & set(args):
             targets += plain
+            check_undo(args, folder, project)
         if name in ("cp", "mv", "ln", "install"):
             targets += [v for n, v in flags(args) if n in ("t", "target-directory")]
-        if any(PROTECTED.search(p) for t in targets for p in places(t, folder, project)):
+        if name == "unzip" or name == "tar" and (
+                re.match(r"[A-Za-z]*x", "".join(args[:1]))
+                or any(re.match(r"-[A-Za-z]*x|--(extract|get)$", a) for a in args)):
+            into = [v for n, v in flags(args) if n in ("d", "C", "directory")] or [""]
+            targets += [os.path.join(i, a) for i in into for a in ["", *plain]]
+        if "{}" in targets:
+            searched = command.stage
+        if any(PROTECTED.search(p) or imported and RULES.search(p)
+               for t in targets for p in files_named(t, given, folder, project)):
             block("scope.txt, paths.txt, rate-limit.txt, program.md, rules/, and the guards "
                   "with their settings are the user's to change. Ask the user.")
 
@@ -978,21 +1300,6 @@ def substituted(text):
         except (ValueError, IndexError):
             found.append(Command("?", [], Stage([], [], ""), []))
     return found
-
-
-def assigned(text):
-    """What the text gives to variables: the b.c of `a=b.c`, and the words of a `for`."""
-    found = []
-    for stage in stages(strip_heredocs(text)):
-        words = [w for w in stage.words if w not in KEYWORDS | {"declare", "export", "local"}]
-        if words[:1] == ["for"]:
-            found += words[3:]
-        for word in words:
-            value = re.fullmatch(r"[A-Za-z_]\w*\+?=(.*)", word, re.S)
-            if not value:
-                break
-            found.append(value.group(1))
-    return {word.lower() for value in found for word in value.split()}
 
 
 def check_enumerator(command, before):
@@ -1070,7 +1377,7 @@ def check_closed(text, found, project):
         plain = re.sub(r"%(25)*[0-9A-Fa-f]{2}|\\[nrt]", " ", plain)  # %2Fhost, \nhost
         anywhere = {n.lower() for n in HOST_NAME.findall(plain)}
     if found is not None and (loud or remote):
-        named |= assigned(text)
+        named |= {word.lower() for _, value in values_given(text) for word in value.split()}
     for command in loud + remote:
         if command.name not in FETCHERS:
             package = command.name in PACKAGE_TOOLS or command.args[:2] == ["-m", "pip"]
@@ -1099,9 +1406,12 @@ def only_own(command, project):
     elif name in FETCHERS:
         hides = any(re.match(r"-[^-]*i|--input", a) for a in args)
     else:
-        hides = any(n in ("l", "list", "i", "request") for n, _ in given)
+        hides = any(n in ("l", "list", "i", "request", "file", "targets", "df")
+                    for n, _ in given)
     shown = (fetched(command) if name in FETCHERS else
              [v for n, v in given if n in ("u", "url", "target", "d", "domain")])
+    if name in OTHER_SCANNERS and not shown:
+        shown = [a for a in args if not a.startswith("-")]
     return (bool(shown) and not hides and not {"xargs", "parallel"} & set(command.wrappers)
             and not scope_rejects(shown, project, "--filter-own"))
 
@@ -1124,11 +1434,29 @@ def hidden_code(command):
     name, word = command.name, command.word
     if name in SHELLS:  # the text after -c is checked as commands of its own
         return not (text_only(command) and command.args[0].startswith(("-", "+")))
+    if name in CONTAINERS:
+        return bool({"run", "exec", "create", "start", "up"} & set(command.args))
     return bool(
-        name in RUNNERS or name == "?" or INTERPRETER.match(name) or word in (".", "source")
-        or re.search(r"[$`]|^\{\}|\.(py|sh|js|ts|rb|pl|php)$", word)
+        name in RUNNERS or name == "?" or INTERPRETER.match(name) or word == "source"
+        or re.search(r"[$`]|^\{\}|^\.", word) or SCRIPT.search(word)
         or "/" in word and not SYSTEM_FOLDERS.match(os.path.normpath(word))
         or name.endswith("awk") and SELF_CONNECTS.search(" ".join(command.args)))
+
+
+def starts_code(command, folder, project):
+    """True when an argument names a program or a script, which the command may start."""
+    if text_only(command) or command.name in NAMES_ONLY | CONTAINERS:
+        return False
+    for i, arg in enumerate(command.args):
+        if i and takes_value(command.name, command.args[i - 1]):
+            continue
+        for word in arg.split():
+            name = tool_name(word) if SYSTEM_FOLDERS.match(word) else word
+            path = os.path.join(project, places(word, folder, project)[0])
+            if (name in SENDERS | SHELLS or INTERPRETER.match(name) or SCRIPT.search(word)
+                    or os.path.isfile(path) and os.access(path, os.X_OK)):
+                return True
+    return False
 
 
 def check_stop(text, found, project, folder):
@@ -1141,17 +1469,22 @@ def check_stop(text, found, project, folder):
     if found is None:
         block(f"{refusal} This command cannot be parsed, so it may be a test.")
     inner = [(command, folder) for command in substituted(text)]
-    others = [c for c, where in [*standing(found, folder), *inner]
-              if not own_tool(c, where, project)]
-    senders = FETCHERS | set(SCANNERS) | UNSUPPORTED | ENUMERATORS
-    for command in others:
-        if command.name in senders:
+    others = []
+    for command, where in [*standing(found, folder), *inner]:
+        if own_tool(command, where, project):
+            continue
+        others.append(command)
+        name, args, wrappers = command.name, command.args, set(command.wrappers)
+        # A host that is in sight is refused by its name below.
+        unseen = ({"xargs", "parallel"} & wrappers
+                  or any(re.search(r"[$`]|\{\}", a) for a in args))
+        if name in SENDERS:
             refused = not only_own(command, project)
-        elif command.name in NETWORK:  # refused by name below, unless the name is hidden
-            refused = ({"xargs", "parallel"} & set(command.wrappers)
-                       or any(re.search(r"[$`]|\{\}", a) for a in command.args))
+        elif name in CONNECTS:
+            refused = unseen and (name != "openssl" or {"s_client", "s_time", "ocsp"} & set(args))
         else:
-            refused = hidden_code(command)
+            refused = (hidden_code(command) or starts_code(command, where, project)
+                       or unseen and {"uvx", "pipx"} & wrappers)
         if refused or any(re.match("/dev/(tcp|udp)/", t) for _, t in command.stage.redirects):
             block(f"{command.word or 'this command'}: {refusal}")
     remote = [a for c in others if c.name == "git" and GIT_REMOTE & set(c.args) for a in c.args]
@@ -1167,12 +1500,16 @@ def check_methods(text, found, project):
     if not rules:
         return
     for command in found + substituted(text):
+        name, args = command.name, command.args
         # Only a first argument is surely an option, and not the value of one.
-        first = Command(command.name, command.args[:1], command.stage, [])
-        if (command.name not in set(SCANNERS) | UNSUPPORTED or informational(first)
+        first = Command(name, args if args[:1] == ["-h"] else args[:1], command.stage, [])
+        if (name not in set(SCANNERS) | UNSUPPORTED | OTHER_SCANNERS or informational(first)
                 or only_own(command, project) and not names_target(text, project)):
             continue
-        for method in ["automated-scanning", "brute-force"][:2 if command.name == "ffuf" else 1]:
+        guesses = name in BRUTE_FORCE or name == "nuclei" and any(
+            n in ("t", "templates", "tags") and re.search("brute-?force|default-login", v)
+            for n, v in flags(args))
+        for method in ["automated-scanning", "brute-force"][:2 if guesses else 1]:
             verdict = rules["methods"].get(method, "unclear")
             if verdict != "allowed":
                 block(f"{command.name}: the program's rules do not allow {method} "
@@ -1275,11 +1612,13 @@ def main():
     if agent in OFFLINE_AGENTS:
         check_offline(context, agent)
 
-    scanners = []
+    scanners, fetchers = [], []
     for command in found:
         name = command.name
         if name.startswith("$") and MENTIONS_TRAFFIC.search(text):
             block("call the tool by its name or path, not through a variable")
+        if name == "?" and MENTIONS_TRAFFIC.search(command.word):
+            block("this command cannot be parsed; simplify the quoting")
         if informational(command):
             continue
         if name == "trufflehog" and "--no-verification" not in command.args:
@@ -1288,8 +1627,10 @@ def main():
             block(f"this guard cannot verify the rate of {name}. Ask the user.")
         if name in FETCHERS:
             check_fetcher(command, context)
+            fetchers.append(command)
         if name in SCANNERS:
             scanners.append(command)
+    check_pace(fetchers, context)
     if len(scanners) > 1:
         block("one scanning tool at a time: run them as separate commands")
     if scanners:

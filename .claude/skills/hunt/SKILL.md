@@ -7,7 +7,8 @@ description: The bug hunting workflow for this project - which agent and model d
 
 Before anything: read `program.md` and `scope.txt`, check that `rate-limit.txt`
 matches the program's limit, and check which test accounts exist. If any of
-these is blank, stop and ask.
+these is blank, stop and ask. If the folder has a `rules` link, also read
+`rules/rules.md` and tell the user in one line what waits in `rules/pending.md`.
 
 ## Who does what
 
@@ -35,9 +36,11 @@ Offline agents can run in parallel.
 4. **Probing** (`sonnet-recon`) of the high and medium hosts, then filter and
    triage what comes back.
 5. **Hunting** (main session or `opus-hunter`) on the best leads, one file per
-   lead in `findings/`. `web-hunting` has bug-class playbooks. Leads in client
-   code (browser extensions, desktop apps, JavaScript bundles) go to
-   `mythos-auditor` once the source is under `source/`.
+   lead in `findings/`. In a folder with a `rules` link, `check-scope --record`
+   comes first for each lead (`CLAUDE.md`, "Imported folders"): drop a "no", and
+   collect every "ask" for the user in one message. `web-hunting` has bug-class
+   playbooks. Leads in client code (browser extensions, desktop apps, JavaScript
+   bundles) go to `mythos-auditor` once the source is under `source/`.
 6. **Escalation** (`mythos-auditor`) when a lead hits a wall: three distinct
    approaches failed, or reachability or exploitability cannot be settled. Hand
    it the finding file, the code and requests that matter, and one question.

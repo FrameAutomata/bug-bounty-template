@@ -55,12 +55,16 @@ ADDRESS = re.compile(SCHEME.pattern + r"|\[|[^/?#=:]*[$`{]"
 BARE_ADDRESS = re.compile(r"(?:[^/\s]*@)?[\w%-]+(?:\.[\w%-]+)+\.?(?::\d*)?/")
 GIT_ADDRESS = re.compile(r"(?:[\w.-]+@)?([\w-]+(?:\.[\w-]+)+):(?!//)/*(.+)")
 REPO_NAME = re.compile(r"[\w.%-]*/[\w.%/-]+")
-QUOTED_PATH = re.compile(r"""["'`](/[^\s"'`<>]*)""")
+# Also the end of a text, after a base address that is filled in: f"{base}/x", "%s/x".
+QUOTED_PATH = re.compile(r"""(?:["'`}]|%s)(/[^\s"'`<>]*)""")
+NO_PATH = "If it is no path, write it without the slash."  # such as f"{done}/{count}"
 ADDRESS_KEY = re.compile(r"(?i)(ur[il]|href|link|target|domain|server|host\w*)s?$")
 # What a request line asks for, wherever it stands: a request can hide in a body.
 REQUEST_TARGET = re.compile(r"(?<!\S)((?:/|[\w+.-]+://)\S*)[ \t]+HTTP/\d")
-BROWSERS = re.compile(r"mcp__(firefox|chromium|playwright|claude-in-chrome)"
-                      r"|evaluate|navigat|browser")
+# The same names as page_re in scope-guard.
+BROWSERS = re.compile(r"mcp__(playwright|firefox|chromium|[Cc]laude[-_](in[-_][Cc]hrome|[Bb]rowser"
+                      r"|[Pp]review)|computer-use|remote-devices)"
+                      r"|evaluate|navigat|browser|devtools|puppeteer|selenium")
 BURP_REQUEST = re.compile(r"mcp__burp__.*(send_|repeater|intruder|editor)")
 CRAWLERS = re.compile(r"mcp__zap__(?!zap_(get|list|read|version|info))|mcp__burp__.*(scan|crawl)")
 
@@ -356,7 +360,7 @@ class Rules:
             "unclear": f"{place} is unclear in the program's rules ({source}). Do not request "
                        "it; ask the user.",
             "outside": f"{place} is outside what scope.txt allows there, {source}.",
-            "unreadable": f"{place} {source}. Write the path plainly.",
+            "unreadable": f"{place} {source}. Write the path plainly. {NO_PATH}",
         }[verdict])
 
     def require_open(self, host, path, testing):
@@ -374,7 +378,7 @@ class Rules:
                 if fixed.startswith(reading) or star and reading.startswith(fixed):
                     refuse(f"part of {shown(path)} is filled in when this runs, and it could "
                            f"become {shown(ban.path)}, which paths.txt lists for {ban.host}. "
-                           "Write each address out in full.")
+                           f"Write each address out in full. {NO_PATH}")
 
 
 def requests(pairs, hosts=(), headers=(), targets=()):
@@ -551,22 +555,6 @@ class Shell:
             return []
         return [pair for text in found for pair in split(text)]
 
-    def operands(self, command):
-        """The words of a fetcher that are neither options nor their values."""
-        found, skip = [], False
-        for arg in command.args:
-            if skip:
-                skip = False
-            elif not arg.startswith("-"):
-                found.append(arg)
-            elif arg.startswith("--url="):
-                found.append(arg.removeprefix("--url="))
-            else:
-                letters = self.parser.curl_letters(arg) if command.name == "curl" else ""
-                skip = arg in self.parser.VALUE_OPTIONS[command.name] or (
-                    letters == arg[1:] and letters[-1:] in tuple(self.parser.CURL_LETTERS))
-        return found
-
     def option(self, command, letter, *names):
         """The values of an option, as -X v, -Xv, -sX v, --request v or --request=v."""
         found = []
@@ -607,7 +595,7 @@ class Shell:
         for value in self.option(command, "H", "--header", "--url"):
             if value.startswith("@"):  # curl reads these from a file
                 self.refuse_hidden(value)
-        pairs = [pair for word in self.operands(command) for pair in self.addresses(word)]
+        pairs = [pair for word in self.parser.fetched(command) for pair in self.addresses(word)]
         for sent in self.option(command, "T", "--upload-file"):  # curl adds the file's name
             pairs += [(h, p + os.path.basename(sent)) for h, p in pairs if p.endswith("/")]
         hosts = [host.lower() for value in self.option(command, "", "--connect-to", "--resolve")

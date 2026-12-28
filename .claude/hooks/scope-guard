@@ -4,8 +4,8 @@
 # handed to the tools in fetch_re and scanner_re, and the URLs written into an
 # interpreter call (runner_re). Nothing may touch a host scope.txt marks with
 # "!": no URL in any command, WebFetch, Monitor or browser call may name one, nor
-# may a bare host in a command that connects somewhere (contact_re, runner_re) or
-# an address handed to any other MCP server.
+# may a bare host in a browser call, in a command that connects somewhere (contact_re,
+# runner_re) or in an address handed to any other MCP server.
 #
 # closed-domains.txt names domains whose hosts belong to many customers. WebFetch,
 # Monitor, the browsers and other MCP servers may use a host under one only when
@@ -17,15 +17,18 @@
 # are blocked here, and shell commands in traffic-guard. path-guard, beside this file,
 # decides on paths wherever a rule about one exists. Burp and the browsers get their lists
 # when they start, so after a new exclusion they are blocked until they were restarted.
+# With a file `require-import` beside this one, a folder that was never imported is treated
+# like one that is closed to testing.
 #
 # Exit 2 blocks the call and shows Claude the reason; exit 0 hands the call
 # back to the normal permission rules.
 #
-# It sees only what is written in the tool call. Targets a command reads from a
-# file or stdin are invisible here; traffic-guard checks a scanner's list files
-# and refuses its stdin. What a script holds in its own source, nobody checks.
-# Names are never resolved, so a hostname that points into a "!" range is not
-# caught.
+# It sees only what is written in the tool call. A host that a command puts together, such as
+# $h.example.com, is compared with the "!" entries once for each value of `h` in that command;
+# a part whose value is not there may be anything. Targets a command reads from a file or
+# stdin are invisible here; traffic-guard checks a scanner's list files and refuses its
+# stdin. What a script holds in its own source, nobody checks. Names are never resolved, so
+# a hostname that points into a "!" range is not caught.
 #
 # Every failure blocks: Claude Code lets a call through when a hook exits with
 # anything other than 2, so an unhandled error here would fail open.
@@ -160,6 +163,8 @@ if [[ -n $handle ]]; then
   load_program
 elif [[ -z $stop ]] && is_copy; then
   stop="this is a copy of an imported folder, and its rules may be old. Work in the imported one, or ask the user to import this one."
+elif [[ -z $stop && -e $here/require-import && -e $project/.claude/hooks/scope-guard ]]; then
+  stop="this folder was never imported, so nothing says which rules hold here. Ask the user to run program-rules import."
 fi
 non_target_file=$lists/non-target-hosts.txt
 closed_files=()
@@ -183,8 +188,22 @@ contact_re="$edge"'(ssh|scp|sftp|rsync|openssl|gnutls-cli|ping|ping6|traceroute|
 # by itself through /dev/tcp.
 git_remote_re="$edge"'git[[:space:]]([^;&|]*[[:space:]])?(archive|clone|fetch|ls-remote|pull|push|remote|submodule)([[:space:]]|$)'
 dev_re='/dev/(tcp|udp)/'
+connects_re="$fetch_re|$scanner_re|$contact_re|$git_remote_re|$dev_re"
+# With these, a name can reach such a command from elsewhere in the line.
+passes_re='\$[A-Za-z0-9_@*({]|`|(^|[^A-Za-z0-9_-])(xargs|read|parallel)[[:space:]]'
+# MCP servers that open web pages: browsers, also those of Claude's desktop app, and Firecrawl.
+page_re='^mcp__(playwright|firefox|chromium|[Cc]laude[-_](in[-_][Cc]hrome|[Bb]rowser|[Pp]review)|computer-use|remote-devices|.*[Ff]irecrawl)|^mcp__.*(evaluate|navigat|browser|devtools|puppeteer|selenium)'
 
-url_re='[A-Za-z][A-Za-z0-9+.-]*://[^][:space:]"'"'"'<>`|;&()]+'
+# In the patterns that search a text, a fixed length keeps a long word from taking minutes.
+url_re='[A-Za-z][A-Za-z0-9+.-]{0,30}://[^][:space:]"'"'"'<>`|;&()]+'
+name_re='[A-Za-z0-9_][A-Za-z0-9_-]{0,62}(\.[A-Za-z0-9_-]{1,63})+'
+# A `://` further on belongs to an address in the path or the query.
+scheme_re='^[^/?#\]*://'
+backslash_at_re='^([^/?#\]*://)?[^/?#\]*\\[^/?#]*@(.*)'
+# The parts of a host that are filled in when the command runs: $x, ${x}, {a,b}, {x} in an
+# f-string, %s, the start of a $(...), and its end or that of backticks.
+hole='\$\{[^{}]*\}|\$([A-Za-z_][A-Za-z0-9_]*|[0-9@*]|\([A-Za-z0-9_.-]*)|\{[^{}[:space:]]*\}|%[sd]'
+filled_re='([A-Za-z0-9_.-]{0,99}('"$hole"')|\)[A-Za-z0-9_-]{0,63}\.|[]}`]\.)([A-Za-z0-9_.-]|'"$hole"')*'
 # What a browser takes for a web address, and the one form url_re reads the same.
 web_address_re='^[[:space:]]*([Hh][Tt][Tt][Pp][Ss]?:|[/\][/\])'
 full_url_re='^[A-Za-z]+://[^][:space:]/\"'"'"'<>`|;&()]+([/?#][^[:space:]]*)?$'
@@ -198,8 +217,7 @@ value_re='(^|[[:space:]])(-H|--header|--user-agent|--cookie|--referer|--post-dat
 # hold no unquoted separator or newline. \1 is what stays.
 word='([^[:blank:]'$'\n'';&|"'"'"'\]|"([^"\]|\\.)*"|'"'"'[^'"'"']*'"'"'|\\.)+'
 curl_value_re='(([[:space:];&|(`/]|^)curl([[:blank:]]+'"$word"')*)[[:blank:]]+(-[fgGikMnNsSv]*[AbdeF]|--data|--data-(ascii|binary|raw|urlencode)|--json|--form|--form-string)'"$a_value"
-quote_chars='["'"'"'\\]'
-stage_breaks='[;&|]'
+quotes='"'"'"'\\'  # for tr. Bash itself takes seconds to replace thousands of characters
 separators='[()<>{}`,]'
 
 host_re='^(\[[0-9a-f:.]+\]|([0-9]{1,3}\.){3}[0-9]{1,3}|([a-z0-9_]([a-z0-9_-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9])(:[0-9]+)?([/?#].*)?$'
@@ -217,7 +235,7 @@ file_ext='txt|json|jsonl|html?|xml|ya?ml|csv|tsv|log|out|sarif|conf|cfg|ini|toml
 normalize() {
   local h="${1,,}"
   h="${h//[$'\t\r\n']/}"  # browsers drop these from an address
-  h="${h#*://}"
+  [[ ! $h =~ $scheme_re ]] || h="${h#*://}"
   h="${h%%[/?#\\]*}"  # browsers and fetchers read a `\` as a `/`
   h="${h##*@}"
   if [[ $h == \[* ]]; then
@@ -290,7 +308,8 @@ load() {
       unsupported+=("$line is an IPv6 range, which this guard cannot match. List the program's IPv6 addresses one per line instead.")
       continue
     else
-      [[ $line == '!'* || ! ${entry#*://} =~ $path_re ]] || pathed=1
+      if [[ $entry =~ $scheme_re ]]; then entry=${entry#*://}; fi
+      [[ $line == '!'* || ! $entry =~ $path_re ]] || pathed=1
       normalize "$entry"
       if inner_wildcard "$REPLY"; then
         if [[ $REPLY =~ ^[0-9.*]+$ ]]; then
@@ -391,15 +410,32 @@ load_scope() {
 }
 
 named=()  # every host that the call names
+
+# True when the address $1 names a second host, which goes to REPLY and has to pass as well.
+# In https://a\@b, curl asks b and a browser asks a. In a/x?to=https://b, without a scheme in
+# front, b may be asked next.
+second_host() {
+  if [[ $1 =~ $backslash_at_re ]]; then
+    REPLY=${BASH_REMATCH[2]}
+  elif [[ $1 == *://* && ! $1 =~ $scheme_re ]]; then
+    REPLY=${1#*://}
+  else
+    return 1
+  fi
+}
+
+# $3 is added to the reason.
 check_excluded() {
   ((scope_loaded)) || load_scope
+  if second_host "$1"; then check_excluded "$REPLY" "$2" "${3:-}"; fi
   normalize "$1"
-  if odd_host "$REPLY"; then
-    block "$2: write the host $REPLY in plain letters, without % codes. A name with other letters has a form that starts with xn--."
+  local host=$REPLY  # matching an address against a range overwrites REPLY
+  if odd_host "$host"; then
+    block "$2: write the host $host in plain letters, without % codes. A name with other letters has a form that starts with xn--."
   fi
-  named+=("$REPLY")
-  if excluded "$REPLY"; then
-    block "$2: $REPLY is marked out of scope in scope.txt. Do not test it, and do not rephrase the call to get past this check."
+  named+=("$host")
+  if excluded "$host"; then
+    block "$2: $host is marked out of scope in scope.txt. Do not test it, and do not rephrase the call to get past this check.${3:-}"
   fi
 }
 
@@ -417,33 +453,45 @@ in_closed() {
   return 1
 }
 
-# For the tools that open pages, which may also read the `read` hosts.
+# The tools that open pages may also read the `read` hosts; with $3 = testing nothing may.
 check_closed() {
   ((${#closed_files[@]})) || return 0
   ((scope_loaded)) || load_scope
+  if second_host "$1"; then check_closed "$REPLY" "$2" "${3:-}"; fi
   normalize "$1"
   local host=$REPLY domain
   if in_closed "$host"; then
     domain=$REPLY
-    matches_any "$host" "${readable[@]}" ||
+    { [[ -z ${3:-} ]] && matches_any "$host" "${readable[@]}"; } ||
       block "$2: $host is not in scope.txt, and under $domain any other host may be somebody else's site. Do not open it, and do not rephrase the call to get past this check."
   fi
 }
 
-# Every host under a closed domain in the text $1, however it is written: fetch("//host"),
-# or an address inside another one. The domain itself does not count, because its name may
-# be the company's.
+# Every host under a closed domain in the text $1. The domain itself does not count, because
+# its name may be the company's.
 check_closed_names() {
   local -a names=()
   local n re
   ((${#closed_files[@]})) || return 0
   ((scope_loaded)) || load_scope
   re=$(IFS='|' && printf '%s' "${closed[*]//./\\.}")
-  mapfile -t names < <(sed -E 's/%(25)*[0-9A-Fa-f]{2}|\\[nrt]/ /g' <<<"$1" |
-    grep -oE '[A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+)+' | grep -iE "\.($re)$" | sort -u || true)
+  mapfile -t names < <(grep -aoE '[A-Za-z0-9_-]{0,63}(\.[A-Za-z0-9_-]{1,63})+' <<<"$1" |
+    grep -aiE "\.($re)$" | sort -u || true)
   for n in "${names[@]}"; do
     check_closed "$n" "$2"
   done
+}
+
+# The "!" hosts and those under closed domains in what a tool that opens pages is given,
+# however they are written: fetch("//host"), or an address inside another one.
+check_page_names() {
+  # Words such as document.title look like hosts, so none of them counts as named by the call.
+  # shellcheck disable=SC2034
+  local -a named=()
+  local text
+  text=$(sed -E 's/%(25)*2[Ee]/./g; s/%(25)*[0-9A-Fa-f]{2}|\\[nrt]/ /g' <<<"$1")
+  check_names "$text" "$2"
+  check_closed_names "$text" "$2"
 }
 
 # Firecrawl can open pages that the call does not name: those that a search finds, and
@@ -472,9 +520,121 @@ check_names() {
   ((${#out_of_scope[@]})) || return 0
   local -a names=()
   local n
-  mapfile -t names < <(LC_ALL=C grep -oE '[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+' <<<"$1" | sort -u || true)
+  # The default in ${x-host} is a host of its own.
+  mapfile -t names < <(LC_ALL=C sed -E 's/\$\{[A-Za-z0-9_]+[-=+]/& /g' <<<"$1" |
+    LC_ALL=C grep -aoE "$name_re" | sort -u || true)
   for n in "${names[@]}"; do
-    check_excluded "$n" "$2"
+    check_excluded "$n" "$2" "${3:-}"
+  done
+}
+
+# True when the host $1, in which a `*` stands for any text, may turn out to be a "!" entry,
+# which goes to REPLY. Of an address, only the numbers before the `*` count. A name that ends
+# in a `*`, such as out.*, is not compared with entries that hold one themselves.
+may_be_excluded() {
+  local host p bits range start=''
+  normalize "$1"
+  host=$REPLY
+  if [[ $host =~ ^[0-9.*]+$ ]]; then
+    start=${host%%\**}
+    start=${start%"${start##*.}"}
+    [[ ${start}0.0.0.0 =~ ^([0-9]+\.){3}[0-9]+ ]] && range=${BASH_REMATCH[0]}
+    start=${start//[!.]/}
+  fi
+  for p in "${out_of_scope[@]}"; do
+    REPLY=$p
+    if [[ $p =~ ^[0-9.]+(/[0-9]+)?$ ]]; then
+      [[ -n ${range:-} ]] || continue
+      bits=${p#"${p%/*}"}
+      bits=${bits:-/32}
+      ((8 * ${#start} >= ${bits#/})) || bits=/$((8 * ${#start}))
+      if in_range "${p%/*}" "$range$bits"; then
+        REPLY=$p
+        return 0
+      fi
+    # Two patterns can both hold when neither contradicts the start or the end of the other.
+    elif [[ $p == *'*'* ]]; then
+      if [[ $host != *'*' && (${p%%\**} == "${host%%\**}"* || ${host%%\**} == "${p%%\**}"*) &&
+        (${p##*\*} == *"${host##*\*}" || ${host##*\*} == *"${p##*\*}") ]]; then
+        return 0
+      fi
+    # shellcheck disable=SC2053  # $host is meant as a pattern
+    elif [[ $p == $host ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# The hosts in $ARGS.positional with their holes filled in from the command in the input: by
+# `for x in a b`, `x=a`, `x=(a b)`, {a,b} and the like. What the command does not show becomes
+# a `*`. In program code a word without quotes is a variable, which may have a value too.
+fill_filter='
+  . as $text
+  | def hole: "\\$\\{[^{}]*\\}|\\$(?:[A-Za-z_]\\w*|[0-9@*]|\\([\\w.-]*)|\\{[^{}\\s]*\\}|%[sd]|[\\]})`]";
+  def shell_words:
+    gsub("\\$\\([^()]*\\)|`[^`]*`"; "*") | gsub("[()\"\u0027]"; "") | splits("\\s+");
+  def code_words:
+    scan("[a-zA-Z]{0,2}(?:\"([^\"]*)\"|\u0027([^\u0027]*)\u0027)|([^\\s,()\\[\\]\"\u0027]+|[\"\u0027])")
+    | if .[2] == null then .[0] // .[1] | splits("\\s+")
+      elif .[2] | test("^[A-Za-z_]\\w*$") then "{\(.[2])}"
+      elif .[2] | test("^(\\d+|\\.split)$") then .[2] | select(. != ".split")
+      else "*" end;
+  def values($name; $code):
+    [ ($text | scan("(?<![\\w$.-])" + $name + "\\s+(?:in|of)\\s+([(\\[][^)\\]]*|[^;\\n]*)")[0]
+        | if test("^[(\\[]") then code_words
+          elif $code then sub("[:)\\]].*"; "") | code_words
+          else shell_words end),
+      ($text | scan("(?<![\\w$.-])" + $name + "(\\s*=(?!=)[ \\t]*)(\\([^()]*\\)|\\[[^\\]]*\\]"
+            + "|(?:\"[^\"]*\"|\u0027[^\u0027]*\u0027|\\$\\([^()]*\\)|`[^`]*`|[^\\s;&|)\"\u0027`])*)(?=([^;\\n]*))")
+        | if .[1] | startswith("[") then .[1] | code_words
+          elif $code or (.[0] | test("\\s=")) then
+            if .[1] | startswith("(") then .[1] else .[1] + .[2] | sub("\\s#.*"; "") end | code_words
+          else .[1] | shell_words end),
+      ($text | if test("\\b(read|mapfile|readarray)\\b[^;|&\\n]*\\b" + $name + "\\b|\\b" + $name
+          + "(\\[[^\\]]*\\])?\\s*(\\+\\+|--|[-+]=)") then "*" else empty end)
+    ] | map(select(. != "" and . != "{\($name)}")
+        | if test("^([\\w.:/@%*-]|" + hole + ")*$") then . else "*" end)
+    | if . == [] then "*" else unique[] end;
+  def options:
+    if test("^\\{\\d+\\.\\.\\d+\\}$") then [scan("\\d+") | tonumber] | range(min; max + 1) | tostring
+    elif test("^\\{.*,.*\\}$") then .[1:-1] | split(",")[]
+    elif test("^(\\$\\{?|\\{\\$?)[A-Za-z_]\\w*(\\[[^\\]]*\\])?\\}?$") then
+      values(capture("(?<name>[A-Za-z_]\\w*)").name; test("^\\{[^$]"))
+    else "*" end;
+  def filled($more):
+    if test(hole) | not then .
+    elif $more == 0 then gsub(hole; "*")
+    else capture("^(?<a>.*?)(?<hole>" + hole + ")(?<z>.*)$") as {$a, $hole, $z}
+      | $a + ($hole | options) + $z | filled($more - 1) end;
+  $ARGS.positional
+  | [limit(2001; .[] | filled(9))] as $found
+  | if ($found | length) > 2000 then map(gsub(hole; "*")) else $found end | unique[]'
+
+# Every host in the command $1 that is put together when it runs. $2 is the same command with
+# its quotes, for the values. A host that is wholly unknown passes here.
+check_filled() {
+  local -a hosts=() loose=() open=()
+  local i host filled
+  ((${#out_of_scope[@]})) || return 0
+  mapfile -t hosts < <(grep -aoE "$filled_re" <<<"$1" | sort -u || true)
+  ((${#hosts[@]})) || return 0
+  mapfile -t loose < <(printf '%s\n' "${hosts[@]}" | sed -E "s/^[])}\`]|$hole/*/g")
+  for i in "${!hosts[@]}"; do
+    if [[ ${loose[i]} == ?*'*' ]] || { [[ ${loose[i]} != '*' ]] && may_be_excluded "${loose[i]}"; }; then
+      open+=("${hosts[i]}")
+    fi
+  done
+  ((${#open[@]})) || return 0
+  filled=$(jq -Rrs "$fill_filter" --args -- "${open[@]}" <<<"$2")
+  mapfile -t hosts <<<"$filled"
+  for host in "${hosts[@]}"; do
+    if [[ $host != *'*'* ]]; then
+      check_excluded "$host" "$3"
+    # The first label or the end has to be known. "$a.$b" and "$i.5" could be anything.
+    elif [[ $host =~ ^[^.*]+\.|[^0-9.*][^*]*$ ]] && may_be_excluded "$host"; then
+      block "$3: $host is only complete when this runs, and it may be $REPLY, which is marked out of scope in scope.txt. Write each host out in the command."
+    fi
   done
 }
 
@@ -482,6 +642,7 @@ check_names() {
 # fetcher makes.
 check_testing() {
   ((scope_loaded)) || load_scope
+  if second_host "$1"; then check_testing "$REPLY" "$2" "${3:-}"; fi
   normalize "$1"
   local host=$REPLY
   [[ -n $host ]] || block "$2: no target host in the call; failing closed"
@@ -535,34 +696,38 @@ check_range() {
     block "$2: part of $1 is not in scope.txt. Use the ranges it lists."
 }
 
+# The pipeline stages of the command $2 in which the pattern $1 matches, one per line.
+stages_with() { tr ';&|' '\n\n\n' <<<"$2" | grep -aE "$1" || true; }
+
 # $1 = a shell command, $2 = the tool that runs it.
 check_command() {
-  local cmd=${1//$'\\\n'/} plain rest stage t u prev fetcher=0 scanner=0 runner=0 allow_nt=1
+  local cmd=${1//$'\\\n'/} plain text rest stage t u prev fetcher=0 scanner=0 runner=0 allow_nt=1
   local -a urls=() stages=() toks=()
-  plain=${cmd//$quote_chars/}
+  plain=$(tr -d "$quotes" <<<"$cmd")
   if [[ $plain =~ $fetch_re ]]; then fetcher=1; fi
   if [[ $plain =~ $scanner_re ]]; then scanner=1 allow_nt=0; fi
   if [[ $plain =~ $runner_re ]]; then runner=1; fi
+  # A written-out \n ends a name, and so does a quote in program code: "a.b".strip(). A \.
+  # stands in a pattern, not in a host.
+  text=$(sed 's/\\[nrt.]/ /g' <<<"$cmd" | tr -d "$quotes")
+  ((!runner)) || text+=$'\n'$(sed 's/\\[nrt.]/ /g' <<<"$cmd" | tr "$quotes" ' ')
 
-  [[ $cmd != *://* ]] || mapfile -t urls < <(grep -oE "$url_re" <<<"$cmd" || true)
+  [[ $cmd != *://* ]] || mapfile -t urls < <(grep -aoE "$url_re" <<<"$cmd" || true)
   for u in "${urls[@]}"; do
     check_excluded "$u" "$2"
   done
   # Bare "!" hosts: anywhere in a command that runs code, otherwise only in the
   # pipeline stages that connect somewhere, so that `grep no.example.com` passes.
-  if ((runner)); then
-    check_names "$plain" "$2"
-  elif ((fetcher || scanner)) ||
-    [[ $plain =~ $contact_re || $plain =~ $git_remote_re || $plain =~ $dev_re ]]; then
-    mapfile -t stages <<<"${plain//$stage_breaks/$'\n'}"
-    rest=""
-    for stage in "${stages[@]}"; do
-      if [[ $stage =~ $fetch_re || $stage =~ $scanner_re || $stage =~ $contact_re ||
-        $stage =~ $git_remote_re || $stage =~ $dev_re ]]; then
-        rest+=$stage$'\n'
-      fi
-    done
-    check_names "$rest" "$2"
+  if ((runner)) || [[ $plain =~ $connects_re ]]; then
+    ((scope_loaded)) || load_scope
+    rest=$plain$'\n'$text
+    if ((!runner)); then
+      check_names "$(stages_with "$connects_re" "$rest")" "$2"
+    fi
+    if ((runner)) || [[ $plain =~ $passes_re ]]; then
+      check_names "$rest" "$2" " If only a note or a filter names it, write that in a command that runs nothing else."
+    fi
+    check_filled "$text" "$(tr -d '\\' <<<"$cmd")" "$2"
   fi
   ((fetcher || scanner || runner)) || return 0
 
@@ -572,7 +737,7 @@ check_command() {
     rest=${rest/"${BASH_REMATCH[0]}"/"${BASH_REMATCH[1]} "}
   done
   urls=()
-  [[ $rest != *://* ]] || mapfile -t urls < <(grep -oE "$url_re" <<<"$rest" || true)
+  [[ $rest != *://* ]] || mapfile -t urls < <(grep -aoE "$url_re" <<<"$rest" || true)
   for u in "${urls[@]}"; do
     check_testing "$u" "$2" "$allow_nt"
   done
@@ -580,10 +745,9 @@ check_command() {
 
   # Bare hosts are read only from the pipeline stages that run a fetcher or a
   # scanner: in `subfinder -d target.com | httpx`, target.com is subfinder's.
-  rest=${rest//$quote_chars/}
-  mapfile -t stages <<<"${rest//$stage_breaks/$'\n'}"
+  rest=$(tr -d "$quotes" <<<"$rest")
+  mapfile -t stages < <(stages_with "$fetch_re|$scanner_re" "$rest")
   for stage in "${stages[@]}"; do
-    [[ $stage =~ $fetch_re || $stage =~ $scanner_re ]] || continue
     # The -r of dnsx names the resolvers it asks, not a target.
     if [[ $stage =~ $edge"dnsx"[[:space:]] &&
       $stage =~ (^|[[:space:]])(-r|-resolver)([[:space:]]+|=)[^[:space:]]+ ]]; then
@@ -594,7 +758,7 @@ check_command() {
     for u in "${toks[@]}"; do
       prev=$t t=${u,,}
       if [[ $t == -*=* ]]; then prev=${t%%=*} t=${t#*=}; fi
-      if [[ $t == *://* ]]; then
+      if [[ $t =~ $scheme_re ]]; then
         continue
       elif [[ $t != -* ]] && odd_host "$t"; then
         block "$2: write the host in $u in plain letters, without % codes. If it is a file, write it as ./$u"
@@ -834,7 +998,7 @@ case $tool in
     # header, HTTP/2's :authority, or a whole URL in the request line. The extension
     # reads a written-out \n as a line break and drops \r, written out or not.
     names=$(jq -r '.tool_input
-      | (.content | strings | gsub("\\\\n"; "\n") | gsub("\\\\r|\r"; "")
+      | (.content | strings | gsub("\\\\n"; "\n") | gsub("\\\\r|\r"; "") | sub("^\\s+"; "")
           | split("\n\n")[0] // "" | split("\n")
           | (.[0] // "" | capture("^\\s*\\S+\\s+(?<at>\\w+://\\S+)").at),
             (.[1:][] | capture("^\\s*host\\s*:(?<at>.*)$"; "i").at)),
@@ -845,6 +1009,9 @@ case $tool in
     while IFS= read -r name; do
       name=${name//[[:space:]]/}
       [[ -z $name ]] || check_excluded "$name" "$tool"
+      for host in ${name//[!A-Za-z0-9._-]/ }; do
+        check_closed "$host" "$tool" testing
+      done
     done <<<"$names"
     ;;
 
@@ -867,7 +1034,7 @@ case $tool in
     if [[ -n $url ]]; then
       check_excluded "$url" "WebFetch"
       check_closed "$url" "WebFetch"
-      check_closed_names "$url" "WebFetch"
+      check_page_names "$url" "WebFetch"
     fi
     ;;
 
@@ -884,47 +1051,41 @@ case $tool in
     check_command "$(arg command)" "Monitor"
     ;;
 
-  # Browsing is checked like WebFetch. Every string in the call is searched,
-  # so a URL inside JavaScript the browser runs counts too. firefox-b, firefox-c
-  # and so on are further browsers, one per test account. Claude in Chrome is the
-  # user's own browser, and Firecrawl fetches pages from its own servers.
-  mcp__playwright__* | mcp__firefox__* | mcp__firefox-*__* | mcp__chromium__* | mcp__chromium-*__* | \
-    mcp__claude-in-chrome__* | mcp__*[Ff]irecrawl*__*)
-    mapfile -t urls < <(jq -r '.tool_input | .. | strings' <<<"$input" | grep -oE "$url_re" || true)
-    for u in "${urls[@]}"; do
-      check_excluded "$u" "$tool"
-      check_closed "$u" "$tool"
-    done
-    if [[ $tool == mcp__*[Ff]irecrawl*__* ]]; then
-      check_closed_names "$(jq -r '.tool_input | .. | objects
-        | .url, .script, .code, .prompt | strings' <<<"$input")" "$tool"
-      check_firecrawl
-    else
-      check_closed_names "$(jq -r '.tool_input | .. | strings' <<<"$input")" "$tool"
-    fi
-    # A browser also takes `https:host`, `//host` and `https:///host`, in which
-    # no host was found above.
-    url="$(arg url)"
-    if [[ $url =~ $web_address_re && ! $url =~ $full_url_re ]]; then
-      block "$tool: write the address in full, as https://host/path"
-    fi
-    check_addresses
-    ;;
-
-  # Any other server: what it does is unknown, so only its address arguments are
-  # checked. A "!" host in the text of a note or a report is no request.
   mcp__*)
-    check_addresses
-    if [[ $tool == *evaluate* || $tool == *navigat* || $tool == *browser* ]]; then
-      check_closed_names "$(jq -r '.tool_input | .. | strings' <<<"$input")" "$tool"
+    # Browsing is checked like WebFetch. Every string in the call is searched,
+    # so a URL inside JavaScript the browser runs counts too. firefox-b, firefox-c
+    # and so on are further browsers, one per test account. Claude in Chrome is the
+    # user's own browser, and Firecrawl fetches pages from its own servers.
+    if [[ $tool =~ $page_re ]]; then
+      mapfile -t urls < <(jq -r '.tool_input | .. | strings' <<<"$input" | grep -aoE "$url_re" || true)
+      for u in "${urls[@]}"; do
+        check_excluded "$u" "$tool"
+        check_closed "$u" "$tool"
+      done
+      # What Firecrawl is told to search for may name any host.
+      if [[ $tool == mcp__*[Ff]irecrawl*__* ]]; then
+        check_page_names "$(jq -r '.tool_input | .. | objects
+          | .url, (.urls | arrays[]), .script, .code, .prompt | strings' <<<"$input")" "$tool"
+        check_firecrawl
+      else
+        check_page_names "$(jq -r '.tool_input | .. | strings' <<<"$input")" "$tool"
+      fi
+      # A browser also takes `https:host`, `//host` and `https:///host`, in which
+      # no host was found above.
+      url="$(arg url)"
+      if [[ $url =~ $web_address_re && ! $url =~ $full_url_re ]]; then
+        block "$tool: write the address in full, as https://host/path"
+      fi
     fi
+    # Any other server: what it does is unknown, so only its address arguments are
+    # checked. A "!" host in the text of a note or a report is no request.
+    check_addresses
     ;;
 esac
 
 # --- The program's rules ---
 # traffic-guard holds shell commands to them, also those of Monitor.
 
-page_re='^mcp__(playwright|firefox|chromium|claude-in-chrome|.*[Ff]irecrawl)|^mcp__.*(evaluate|navigat|browser)'
 sends=0
 case $tool in
   WebFetch | mcp__burp__* | mcp__zap__*) sends=1 ;;

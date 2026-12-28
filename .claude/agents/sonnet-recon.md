@@ -12,7 +12,9 @@ leads.
 
 Before sending anything, read `program.md` and `scope.txt`. Commands and file
 layout are in `.claude/skills/hunt/references/recon.md`; use the
-`nuclei-template` skill when writing templates.
+`nuclei-template` skill when writing templates. In a folder with a `rules` link, run
+`check-scope <url> - <tool>` before the first scan of a host, and leave the host alone
+unless it says yes.
 
 - Passive sources first, then probing. Filter every target list with
   `bash .claude/hooks/scope-guard --filter` before a tool reads it.

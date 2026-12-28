@@ -386,7 +386,7 @@ def test_hostile_rules():
     # Nor may a long call, whatever it holds.
     start = time.monotonic()
     for blob in ("a" * 200_000, "a." * 100_000, "1" * 200_000, "a@" * 100_000, "/;" * 100_000,
-                 ",a" * 100_000, "'/a" * 20_000, "$" * 50_000):
+                 ",a" * 100_000, "'/a" * 20_000, "$" * 50_000, "%s/a}" * 20_000):
         outcome(guard["check_call"], {"tool_name": "Bash", "tool_input": {"command": f"x {blob}"}}, RULES)
         outcome(guard["check_call"], {"tool_name": "mcp__firefox__evaluate_script",
                                       "tool_input": {"function": blob, "url": blob}}, RULES)
@@ -549,6 +549,18 @@ def test_other_commands():
     for code in (f"get('{A}/store')", f"get(f'{A}/store/{{p}}')", f"get('{A}/store/' + p)",
                  "open('/merchant')", f"get('{LIM}/api/x')", "print('a/b'.split('/'))"):
         shell("allow", f"python3 -c \"{code}\"")
+    # The path after a base address that is filled in.
+    for code in (f'B = "{A}"\nget(f"{{B}}/merchant")', f'B = "{A}"\nget(f"{{B}}/store/../merchant")',
+                 f'get("{{}}/merchant".format("{A}"))', f'get("%s/merchant" % "{A}")',
+                 f'B = "{A}"\nfor p in ("x", "merchant"):\n    get(f"{{B}}/{{p}}")'):
+        shell("block", f"python3 - <<'EOF'\n{code}\nEOF")
+    shell("block", f"node -e 'const b = \"{A}\"; fetch(`${{b}}/merchant`)'")
+    for code in (f'B = "{A}"\nget(f"{{B}}/store")', f'get("%s/merchants" % "{A}")',
+                 f'get("{A}/store")\nopen(f"{{out}}/x.json", "w")', 'get(f"{B}/merchant")'):
+        shell("allow", f"python3 - <<'EOF'\n{code}\nEOF")
+    for text in ('f"{done}/{count}"', '"%s/%s" % (done, count)'):
+        shell("block", f"python3 - <<'EOF'\nget('{A}/store')\nprint({text})\nEOF",
+              needle="If it is no path, write it without the slash.")
     shell("allow", f"curl -s -H 'Origin: {LIM}' {LIM}/api | python3 -m json.tool")
     # Text about a denied address, as with "!" hosts, and tools nobody listed.
     shell("block", f"grep '{A}/merchant' notes.md")
@@ -705,11 +717,15 @@ def test_pages():
                     "https://a。prog.test/merchant", "https://a.prog.test\\merchant@b.prog.test/",
                     "https://b.prog.test\\@a.prog.test/merchant", "view-source:" + A + "/merchant"):
             expect("block", tool, {"url": url})
+    for tool in ("Claude_in_Chrome__run", "Claude_Browser__run", "Claude_Preview__run", "computer-use__type",
+                 "remote-devices__run", "chrome-devtools__run", "puppeteer__run", "selenium__run"):
+        expect("block", f"mcp__{tool}", {"text": "fetch('/merchant')"})
     script = "mcp__firefox__evaluate_script"
     for code in ("fetch('/merchant/x')", r"fetch('\x2fmerchant')", r"fetch('\u002fmerchant')",
                  r"fetch('\/merchant')", r"fetch('\u{2f}mer\tchant')", f"fetch('{A}/merchant')",
                  "fetch('//a.prog.test/merchant')", "fetch(`/${p}`)", f"fetch('{A}/' + p)",
-                 "location.href='/x/..%2fmerchant'", "fetch(`https://${h}/merchant`)"):
+                 "location.href='/x/..%2fmerchant'", "fetch(`https://${h}/merchant`)",
+                 "fetch(`${location.origin}/merchant`)"):
         expect("block", script, {"function": f"() => {code}"})
     for code in ("fetch('/store')", "document.title", f"fetch('{A}/store')", "x.split('/')", "a / b",
                  f"fetch('{LIM}/login')", f"fetch('{A}/store/' + id)"):

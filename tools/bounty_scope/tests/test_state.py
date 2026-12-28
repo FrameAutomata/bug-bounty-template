@@ -36,13 +36,18 @@ def row(id, verdict, basis="line", sha="s1", evidence=(), unless=None):
 
 
 def generated(**more):
-    return {"hosts": [], "denied": [], "paths": [], "repos": [], "other": [], "notes": [],
+    return {"hosts": [], "denied": [], "paths": [], "repos": [], "other": [],
             "counts": {}, **more}
 
 
-def built(*rows, **more):
-    return {"rows": list(rows), "rate": None, "headers": [], "denied_hosts": [],
-            "denied_paths": [], "notices": [],
+def built(*rows, rate=None, headers=(), stands=(), **more):
+    """What rules.build gives. `stands` holds quotes that are lines of the policy today."""
+    text = {"source": "policy", "line": 1, "quote": "", "link": ""}
+    more |= {kind: [{**text, "sha": f"line {x['line']}", **x} for x in more.get(kind, ())]
+             for kind in ("denied_hosts", "denied_paths")}
+    rates = [] if rate is None else [{**text, "rate": rate, "sha": f"rate {rate}"}]
+    return {"rows": [*rows, *(row(f"header:{h}", "allowed") for h in headers)], "rates": rates,
+            "notices": [], "lines": {("policy", line) for line in stands},
             "program": {"submission_state": "open", "gateway": False, "open_scope": False},
             **more}
 
@@ -66,6 +71,9 @@ class Merge(unittest.TestCase):
 
     def item(self, key):
         return next((i for i in self.pending["items"] if i["key"] == key), None)
+
+    def answered(self):
+        return [(i["key"], i["said"], i["yes"], i["ask"]) for i in self.pending["answered"]]
 
     def accept(self, key, act=None):
         item = self.item(key)
@@ -111,6 +119,15 @@ class Hosts(Merge):
         active = self.merge(generated(hosts=[host("*.acme.test")]))
         self.assertEqual((active["hosts"], self.pending["items"]), ([], []))
 
+    def test_a_skipped_host_can_still_be_allowed(self):
+        table = generated(hosts=[host("a.acme.test")])
+        self.decisions = [said("skip", "host a.acme.test")]
+        self.merge(table)
+        self.assertEqual(self.answered(), [("host a.acme.test", "skip", "allow", "pick")])
+        self.decisions.append(said("allow", "host a.acme.test"))
+        self.assertEqual(self.entries(self.merge(table)), ["a.acme.test"])
+        self.assertEqual(self.answered(), [])
+
     def test_the_last_decision_counts(self):
         table = generated(hosts=[host("a.acme.test")])
         self.decisions = [said("allow", "host a.acme.test"), said("skip", "host a.acme.test")]
@@ -147,11 +164,17 @@ class Hosts(Merge):
 
     def test_type_other_and_covered_hosts_are_asked_alone(self):
         self.merge(generated(
-            hosts=[host("a.acme.test"), host("b.acme.test", type="OTHER"), host("c.acme.test")],
-            notes=[{"code": "covered-by-exclusion", "asset": "11", "entry": "c.acme.test"}]))
+            hosts=[host("a.acme.test"), host("b.acme.test", type="OTHER"),
+                   host("c.acme.test", covered=True)]))
         self.assertEqual({i["key"]: i["ask"] for i in self.pending["items"]},
                          {"host a.acme.test": "all", "host b.acme.test": "alone",
                           "host c.acme.test": "alone"})
+
+    def test_an_entry_wider_than_its_row_shows_the_row(self):
+        listed = "https://a.acme.test:8443"
+        self.merge(generated(hosts=[host("a.acme.test", listed=listed), host("b.acme.test")]))
+        self.assertEqual([self.item(f"host {name}.acme.test")["listed"] for name in "ab"],
+                         [listed, None])
 
     def test_repos_follow_the_same_rules(self):
         table = generated(repos=[repo("github.com/acme/tool"), repo("github.com/acme/no", False)])
@@ -201,6 +224,17 @@ class Denies(Merge):
         self.assertEqual(self.entries(active, "denied"), ["a.acme.test"])
         self.assertEqual((active["hosts"], self.pending["items"]), ([], []))
 
+    def test_the_user_can_take_their_own_deny_back(self):
+        table = generated(hosts=[host("a.acme.test")], denied=[denied("no.acme.test")])
+        self.decisions = [said("allow", "host a.acme.test"), said("deny", "host a.acme.test"),
+                          said("deny", "host no.acme.test")]
+        self.merge(table)
+        self.assertEqual(self.answered(), [("host a.acme.test", "deny", "drop", "pick")])
+        self.decisions += [said("drop", "host a.acme.test"), said("drop", "host no.acme.test")]
+        active = self.merge(table)
+        self.assertEqual(self.entries(active, "denied"), ["no.acme.test"])
+        self.assertIsNotNone(self.item("host a.acme.test"))
+
     def test_vanished_deny_that_the_user_also_denied_raises_no_question(self):
         self.decisions = [said("deny", "host no.acme.test")]
         self.merge(generated(denied=[denied("no.acme.test")]))
@@ -244,6 +278,130 @@ class Denies(Merge):
         self.assertEqual(self.merge(table)["repos"], [])
         self.accept("repo github.com/acme/no")
         self.assertEqual([r["in"] for r in self.merge(table)["repos"]], [True])
+
+
+class Lines(Merge):
+    """Lines of the program's text that exclude something or set the rate."""
+
+    def text(self, *names, sha="s1", **more):
+        return built(denied_hosts=[{"entry": n, "source": "policy", "line": 3, "sha": sha,
+                                    "quote": "Do not hesitate to test it."} for n in names], **more)
+
+    def test_one_answer_lifts_all_that_a_line_takes_away(self):
+        line = {"source": "policy", "line": 3, "sha": "s1", "quote": "Do not hesitate to test it."}
+        text = self.text("shop.acme.test", "*.shop.acme.test", rate=2, denied_paths=[
+            {"verb": "unclear", "host": "a.acme.test", "path": "/x", **line}])
+        text["rates"][0] |= line
+        table = generated(hosts=[host("*.acme.test")], paths=[path("b.acme.test", "/y")])
+        self.merge(table, text)
+        self.assertEqual([i["ask"] for i in self.pending["items"]], ["all", "pick"])
+        self.assertEqual(self.item("line s1")["takes"], [
+            "host shop.acme.test", "host *.shop.acme.test", "path a.acme.test /x", "rate 2"])
+        self.assertEqual([q["quote"] for q in self.item("line s1")["quotes"]],
+                         ["Do not hesitate to test it."])
+        self.accept("line s1")
+        for _ in range(2):  # the last rules.json still had them
+            active = self.merge(table, text)
+            self.assertEqual((active["denied"], active["rate"]), ([], None))
+            self.assertEqual([p["path"] for p in active["paths"]], ["/y"])
+            self.assertEqual([i["key"] for i in self.pending["items"]], ["host *.acme.test"])
+        # The same words elsewhere, or other words, are another line.
+        active = self.merge(table, self.text("shop.acme.test", sha="s2"))
+        self.assertEqual(self.entries(active, "denied"), ["shop.acme.test"])
+
+    def test_a_lifted_line_lifts_nothing_of_the_table_or_the_user(self):
+        table = generated(denied=[denied("no.acme.test")])
+        self.decisions = [said("deny", "host my.acme.test"), said("permit", "line s1", "s1")]
+        text = self.text("no.acme.test", "my.acme.test")
+        self.assertEqual(self.entries(self.merge(table, text), "denied"),
+                         ["my.acme.test", "no.acme.test"])
+        self.decisions.pop()
+        self.merge(table, text)
+        self.assertIsNone(self.item("line s1"))  # it takes away nothing of its own
+        self.merge(table, self.text("no.acme.test", "x.acme.test"))
+        self.assertEqual(self.item("line s1")["takes"], ["host no.acme.test", "host x.acme.test"])
+        self.accept("line s1")
+        active = self.merge(table, self.text("no.acme.test", "x.acme.test"))
+        self.assertEqual(self.entries(active, "denied"), ["my.acme.test", "no.acme.test"])
+
+    def test_an_exclusion_that_waits_is_not_forgotten_for_another_line(self):
+        first, second = ({"entry": "x.acme.test", "why": "text", "source": "policy", "link": "",
+                          "line": n, "quote": quote, "sha": f"s{n}"}
+                         for n, quote in ((1, "Never test x."), (2, "Hands off x.")))
+        self.merge(text=built(denied_hosts=[first]))
+        self.merge()
+        self.assertEqual(self.item("host x.acme.test")["yes"], "drop")
+        # Another line takes the host's place, one reading misses it, and the user lifts it.
+        for found in ([second], [], [second]):
+            self.merge(text=built(denied_hosts=found, stands=["hands off x."]))
+        self.accept("line s2")
+        for _ in range(2):
+            active = self.merge(text=built(denied_hosts=[second], stands=["hands off x."]))
+            self.assertEqual(self.entries(active, "denied"), ["x.acme.test"])
+        self.assertEqual(self.item("host x.acme.test")["was_quotes"][0]["quote"], "Never test x.")
+        self.accept("host x.acme.test")
+        for _ in range(2):
+            active = self.merge(text=built(denied_hosts=[second], stands=["hands off x."]))
+            self.assertEqual(active["denied"], [])
+        # Once the first line stands again, only its own question counts.
+        self.merge(text=built(denied_hosts=[first, second]))
+        self.assertEqual(self.entries(self.previous, "denied"), ["x.acme.test"])
+        self.accept("line s1")
+        self.assertEqual(self.merge(text=built(denied_hosts=[first, second]))["denied"], [])
+
+    def test_a_yes_to_a_line_lapses_when_it_takes_away_more(self):
+        self.merge(text=self.text("shop.acme.test"))
+        self.accept("line s1")
+        self.assertEqual(self.merge(text=self.text("shop.acme.test"))["denied"], [])
+        active = self.merge(text=self.text("shop.acme.test", "pay.acme.test"))
+        self.assertEqual(self.entries(active, "denied"), ["pay.acme.test", "shop.acme.test"])
+        self.assertIsNotNone(self.item("line s1"))
+
+    def test_a_yes_to_a_line_ends_when_the_line_goes(self):
+        self.merge(text=self.text("shop.acme.test"))
+        self.accept("line s1")
+        self.assertEqual(self.merge(text=self.text("shop.acme.test"))["denied"], [])
+        self.assertEqual(self.merge()["denied"], [])
+        for _ in range(2):  # it comes back
+            active = self.merge(text=self.text("shop.acme.test"))
+            self.assertEqual(self.entries(active, "denied"), ["shop.acme.test"])
+
+    def test_a_yes_to_a_line_outlasts_a_compile_without_a_reading(self):
+        self.merge(text=self.text("shop.acme.test"))
+        self.accept("line s1")
+        self.merge(text=self.text("shop.acme.test"))
+        self.merge(text=built(unread=True))  # only the reader finds this line
+        self.assertEqual(self.merge(text=self.text("shop.acme.test"))["denied"], [])
+
+    def test_a_question_names_a_rate_that_is_not_the_lowest(self):
+        text = self.text("shop.acme.test", rate=3)
+        text["rates"][0]["sha"] = "s1"
+        text["rates"].append({**text["rates"][0], "rate": 1, "sha": "move"})
+        self.merge(text=text)
+        self.assertEqual(self.item("line s1")["takes"], ["host shop.acme.test", "rate 3"])
+
+    def test_only_the_line_that_sets_the_rate_is_asked(self):
+        text = built(rate=5)
+        text["rates"].append({**text["rates"][0], "rate": 0, "sha": "mails"})
+        self.assertEqual(self.merge(text=text)["rate"], 0)
+        self.assertEqual([i["key"] for i in self.pending["items"]], ["line mails"])
+        self.accept("line mails")
+        self.assertEqual(self.merge(text=text)["rate"], 5)
+        self.assertEqual([i["key"] for i in self.pending["items"]], ["line rate 5"])
+
+    def test_what_a_later_reading_leaves_out_stays_while_its_line_stands(self):
+        words = "do not hesitate to test it."
+        gone = "host shop.acme.test"
+        self.merge(text=self.text("shop.acme.test"))
+        for stands, ask in (([words], "pick"), ([], "all")):
+            active = self.merge(text=built(stands=stands))
+            self.assertEqual(self.entries(active, "denied"), ["shop.acme.test"])
+            self.assertEqual((self.item(gone)["ask"], self.item(gone)["still"]),
+                             (ask, bool(stands)))
+            self.assertEqual([q["quote"] for q in self.item(gone)["was_quotes"]],
+                             ["Do not hesitate to test it."])
+        self.accept(gone)
+        self.assertEqual(self.merge(text=built())["denied"], [])
 
 
 class Rows(Merge):
@@ -302,6 +460,73 @@ class Rows(Merge):
         self.accept(f"row {self.AI}", "refuse")
         self.assertEqual(self.merge(text=text)["methods"], {"ai-tools": "banned"})
         self.assertIsNone(self.item(f"row {self.AI}"))
+
+    def test_refuse_lapses_when_its_lines_change(self):
+        listed = built(row("type:xss", "unclear", basis="default"))
+        for id, text in ((self.AI, built(row(self.AI, "allowed"))), ("type:xss", listed)):
+            self.previous, self.decisions = None, []
+            self.merge(text=text)
+            self.decisions = [said("refuse", f"row {id}", "s1")]
+            self.assertEqual(self.verdict(self.merge(text=text), id), "banned")
+            self.assertEqual(self.answered(), [(f"row {id}", "refuse", "permit", "pick")])
+            # The refusal was the user's, so no ban of the program is left behind.
+            changed = built({**text["rows"][0], "approval_sha": "s2"})
+            for _ in range(2):
+                self.assertEqual(self.verdict(self.merge(text=changed), id), "unclear")
+                self.assertEqual((self.item(f"row {id}")["yes"], self.answered()), ("permit", []))
+
+    def test_an_old_yes_does_not_come_back_when_a_ban_goes(self):
+        allowed, ban = built(row(self.AI, "allowed")), built(row(self.AI, "banned", sha="s2"))
+        self.merge(text=allowed)
+        self.accept(f"row {self.AI}")
+        for _ in range(2):
+            self.assertEqual(self.merge(text=allowed)["methods"], {"ai-tools": "allowed"})
+        self.merge(text=ban)
+        for _ in range(2):
+            self.assertEqual(self.merge(text=allowed)["methods"], {"ai-tools": "banned"})
+        self.accept(f"row {self.AI}")
+        for _ in range(2):
+            self.assertEqual(self.merge(text=allowed)["methods"], {"ai-tools": "allowed"})
+
+    def test_a_ban_that_a_later_reading_leaves_out_stays_while_its_line_stands(self):
+        ban = quote("Leave XSS alone.", verdict="banned")
+        before = built(row("type:xss", "banned", sha="s2", evidence=[ban]),
+                       row("type:other-9", "banned", evidence=[ban]))
+        listed = row("type:xss", "allowed", basis="listed", sha="none")
+        self.merge(text=before)
+        for stands, ask in ((["leave xss alone."], "pick"), ([], "all")):
+            active = self.merge(text=built(listed, stands=stands))
+            for id in ("type:xss", "type:other-9"):
+                self.assertEqual(self.verdict(active, id), "banned")
+                item = self.item(f"row {id}")
+                self.assertEqual((item["ask"], item["still"], item["was_quotes"]),
+                                 (ask, bool(stands), [ban]))
+
+    def test_the_old_line_is_shown_only_when_it_is_another(self):
+        """A second sync without a change showed every waiting line twice."""
+        may = quote("You may use AI tools.")
+        for _ in range(2):
+            self.merge(text=built(row(self.AI, "allowed", evidence=[may])))
+        self.assertNotIn("was_quotes", self.item(f"row {self.AI}"))
+        self.merge(text=built(row(self.AI, "allowed", sha="s2", evidence=[quote("Use AI.")])))
+        self.assertEqual(self.item(f"row {self.AI}")["was_quotes"], [may])
+
+    def test_a_type_with_an_exception_can_be_settled(self):
+        text = built(row("type:ssrf", "not_rewarded", unless="unless it reaches data"))
+        self.merge(text=text)
+        self.assertEqual(self.item("row type:ssrf")["ask"], "pick")
+        self.accept("row type:ssrf")
+        self.assertEqual(self.verdict(self.merge(text=text), "type:ssrf"), "allowed")
+        self.merge(text=built(row("type:csrf", "not_rewarded")))
+        self.assertIsNone(self.item("row type:csrf"))
+
+    def test_a_line_in_the_note_on_one_asset_says_for_how_many_hosts_it_counts(self):
+        note = {**quote("Scanners are fine here."), "note_on": "a.acme.test"}
+        hosts = generated(hosts=[host("a.acme.test"), host("b.acme.test")])
+        self.merge(hosts, built(row(self.AI, "allowed", evidence=[note]),
+                                row("method:dos", "allowed", evidence=[quote("Go on.")])))
+        self.assertEqual(self.item(f"row {self.AI}")["hosts"], 2)
+        self.assertNotIn("hosts", self.item("row method:dos"))
 
     def test_stricter_applies_at_once_and_milder_waits(self):
         self.merge(text=built(row("type:xss", "allowed", basis="listed")))
@@ -406,6 +631,46 @@ class Limits(Merge):
         self.accept("rate none")
         self.assertIsNone(self.merge(text=built())["rate"])
 
+    def test_a_rate_that_waits_is_not_forgotten_for_a_lower_one(self):
+        self.merge(text=built(rate=5))
+        self.merge(text=built())
+        self.assertEqual(self.item("rate none")["was"], 5)
+        self.assertEqual(self.merge(text=built(rate=1))["rate"], 1)
+        self.accept("line rate 1")
+        for _ in range(2):
+            self.assertEqual(self.merge(text=built(rate=1))["rate"], 5)
+        self.accept("rate none")
+        self.assertIsNone(self.merge(text=built(rate=1))["rate"])
+
+    def test_an_old_yes_to_a_rate_does_not_come_back(self):
+        self.merge(text=built(rate=2))
+        self.merge(text=built(rate=5))
+        self.accept("rate 5")
+        self.assertEqual(self.merge(text=built(rate=5))["rate"], 5)
+        self.assertEqual(self.merge(text=built(rate=1))["rate"], 1)
+        for _ in range(2):
+            self.assertEqual(self.merge(text=built(rate=5))["rate"], 1)
+        self.assertEqual(self.item("rate 5")["ask"], "all")
+        self.accept("rate 5")
+        self.assertEqual(self.merge(text=built(rate=5))["rate"], 5)
+
+    def test_a_rate_that_a_later_reading_leaves_out_stays_while_its_line_stands(self):
+        text = built(rate=2)
+        text["rates"][0]["quote"] = "At most 2 per second."
+        self.merge(text=text)
+        for stands, ask in ((["at most 2 per second."], "pick"), ([], "all")):
+            self.assertEqual(self.merge(text=built(stands=stands))["rate"], 2)
+            self.assertEqual((self.item("rate none")["ask"], self.item("rate none")["still"]),
+                             (ask, bool(stands)))
+
+    def test_an_unclear_line_about_the_rate_is_asked_by_itself(self):
+        text = built(row("limit:rate", "unclear", evidence=[quote("Be gentle.")]))
+        self.merge(text=text)
+        self.assertEqual(self.item("row limit:rate")["ask"], "alone")
+        self.accept("row limit:rate")
+        self.assertEqual(self.verdict(self.merge(text=text), "limit:rate"), "allowed")
+        self.assertEqual(self.pending["items"], [])
+
     def test_odd_rates_stop_the_merge(self):
         for rate in (True, -1, 2.5, "9"):
             with self.assertRaises(ValueError):
@@ -451,6 +716,18 @@ class Gate(Merge):
         self.assertEqual(self.codes(paused), [])
         self.assertEqual(self.codes(self.program(submission_state="disabled")), ["submission"])
         self.assertEqual(self.codes(self.program()), [])
+
+    def test_a_second_pause_is_another_question(self):
+        self.decisions = [said("permit", "row method:ai-tools", "s1")]
+        paused = self.program(submission_state="paused", gateway=True)
+        self.assertEqual(self.codes(paused), ["submission", "gateway"])
+        self.accept("submission")
+        self.accept("gateway")
+        for _ in range(2):
+            self.assertEqual(self.codes(paused), [])
+        self.assertEqual(self.codes(self.program()), [])
+        for _ in range(2):
+            self.assertEqual(self.codes(paused), ["submission", "gateway"])
 
     def test_values_nobody_expected_close_the_gate(self):
         self.decisions = [said("permit", "row method:ai-tools", "s1")]
@@ -519,6 +796,12 @@ class Files(unittest.TestCase):
             (self.root / "acme.jsonl").write_text(good + bad + "\n")
             with self.assertRaises(state.Refused):
                 state.read_decisions(self.root, "acme")
+
+    def test_a_folder_belongs_to_the_program_of_its_last_import(self):
+        for handle, folder in (("acme", "/a"), ("acme", "/b"), ("shop", "/a")):
+            state.add_folder(self.root, handle, Path(folder))
+        self.assertEqual(state.read_folders(self.root),
+                         [("shop", Path("/a")), ("acme", Path("/b"))])
 
     def test_folder_map(self):
         top = self.root / "acme-program"

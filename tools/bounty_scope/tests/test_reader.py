@@ -5,6 +5,7 @@ import os
 import sys
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from bounty_scope import reader, rules
@@ -36,7 +37,8 @@ class Call(unittest.TestCase):
             got = reader.call(TEXTS, stub(
                 "print(json.dumps({'env': sorted(os.environ), 'files': os.listdir(),"
                 " 'args': sys.argv[1:], 'text': json.loads(text)}))"))
-        self.assertLessEqual(set(got["env"]), {"HOME", "PATH", "LC_CTYPE"})
+        # Python sets the third by itself, and a wrapped one the last.
+        self.assertLessEqual(set(got["env"]), {"HOME", "PATH", "LC_CTYPE", "PYTHONNOUSERSITE"})
         self.assertEqual((got["files"], got["args"]), ([], []))
         self.assertEqual(got["text"], {"sources": [
             {"id": s["id"], "lines": s["lines"]} for s in TEXTS]})
@@ -66,6 +68,16 @@ class Call(unittest.TestCase):
     def test_half_a_surrogate_pair_does_not_stop_it(self):
         got = reader.call([{"id": "policy", "lines": ["\ud800"]}], stub("print(text)"))
         self.assertEqual(got["sources"][0]["lines"], ["\ud800"])
+
+    def test_what_a_reading_rests_on(self):
+        """When any of it changes, the text has to be read again."""
+        before = reader.seal(TEXTS)
+        self.assertEqual(reader.seal([{**s, "link": "elsewhere"} for s in TEXTS]), before)
+        seals = {before, reader.seal(TEXTS[:1])}
+        for name, other in (("SCHEMA", {}), ("load_vocab", dict), ("PROMPT", Path(__file__))):
+            with mock.patch.object(reader, name, other):
+                seals.add(reader.seal(TEXTS))
+        self.assertEqual(len(seals), 5)
 
     def test_the_real_command_has_no_tools(self):
         command = reader.default_command()
@@ -122,10 +134,6 @@ class Form(unittest.TestCase):
             self.refused(form(methods=[good | odd]))
         for value in (True, "2", None, float("nan"), float("inf"), 10**400):
             self.refused(form(limits=[limit | {"value": value}]))
-
-    def test_a_schema_that_asks_for_more_than_is_checked(self):
-        with self.assertRaises(reader.BadForm):
-            reader.check("x", {"type": "string", "maxLength": 1})
 
 
 class Quotes(unittest.TestCase):

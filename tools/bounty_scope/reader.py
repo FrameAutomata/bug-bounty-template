@@ -13,11 +13,11 @@ import tempfile
 from pathlib import Path
 
 from bounty_scope import assets
-from bounty_scope.rules import counts
+from bounty_scope.rules import counts, load_vocab
+from bounty_scope.state import digest
 from bounty_scope.text import bare, clean, normalise
 
-HERE = Path(__file__).resolve().parent
-SCHEMA = json.loads((HERE / "reader-schema.json").read_text(encoding="utf-8"))
+PROMPT = Path(__file__).resolve().with_name("reader-prompt.md")
 MOST_ROWS, LONGEST = 2000, 5000
 # A shorter quote could stand anywhere. A whole line may be as short as it likes.
 SHORTEST = 12
@@ -25,6 +25,35 @@ SHORTEST = 12
 DROPPED = {"methods": "method:{id}", "bug_types": "type:{id}", "limits": "limit:rate",
            "denied_hosts": "denied-host", "denied_paths": "denied-path",
            "headers": "header", "links": "link"}
+
+
+def fields(**kinds):
+    """An object with exactly these fields: a type, a list of types or a tuple of values."""
+    return {"type": "object", "additionalProperties": False, "required": list(kinds),
+            "properties": {name: kind if isinstance(kind, dict) else {"enum": list(kind)}
+                           if isinstance(kind, tuple) else {"type": kind}
+                           for name, kind in kinds.items()}}
+
+
+def form(vocab):
+    """The JSON Schema of the reader's answer: a list of rows for each kind of rule."""
+    line, maybe = {"source": "string", "quote": "string"}, ["string", "null"]
+    return fields(**{name: {"type": "array", "items": fields(**row)} for name, row in {
+        "methods": {"id": tuple(vocab["methods"]), "verdict": ("allowed", "unclear", "banned"),
+                    **line, "unless_quote": maybe},
+        "bug_types": {"id": tuple(vocab["types"]), "verdict": (
+            "allowed", "not_rewarded", "unclear", "banned"), **line, "unless_quote": maybe},
+        "denied_hosts": {"host": "string", **line},
+        "denied_paths": {"host": maybe, "path": "string", **line},
+        "limits": {"what": ("per_second", "per_minute", "per_hour", "per_day", "accounts"),
+                   "value": "number", "per": ("program", "endpoint"), **line},
+        "headers": {"name": "string", **line},
+        "links": {"url": "string", "holds": (
+            "rules", "scope", "exclusions", "terms", "docs", "other"), "source": "string"},
+    }.items()})
+
+
+SCHEMA = form(load_vocab())
 
 
 class BadForm(Exception):
@@ -37,8 +66,15 @@ def default_command(claude="claude"):
             "--disallowedTools", "mcp__*", "--disable-slash-commands",
             "--no-session-persistence", "--permission-prompts", "none",
             "--model", "claude-opus-5-6", "--max-turns", "4", "--max-budget-usd", "2",
-            "--system-prompt-file", str(HERE / "reader-prompt.md"),
+            "--system-prompt-file", str(PROMPT),
             "--output-format", "json", "--json-schema", json.dumps(SCHEMA)]
+
+
+def seal(sources):
+    """The hash of what the reader sees and of all that decides what is made of it. When it
+    changes, the text counts as unread."""
+    texts = [{"id": s["id"], "lines": s["lines"]} for s in sources]
+    return digest([texts, PROMPT.read_text(encoding="utf-8"), SCHEMA, load_vocab()])
 
 
 def call(sources, command, seconds=600):
@@ -67,10 +103,7 @@ def call(sources, command, seconds=600):
 
 
 def check(value, schema, where="the form"):
-    """The part of JSON Schema that reader-schema.json uses. Anything else in it is an error."""
-    if unknown := set(schema) - {"type", "enum", "required", "properties", "items",
-                                 "additionalProperties"}:
-        raise BadForm(f"the schema uses {sorted(unknown)}, which is not checked here")
+    """The part of JSON Schema that SCHEMA uses."""
     kinds = schema.get("type", [])
     fits = {"object": isinstance(value, dict), "array": isinstance(value, list),
             "string": isinstance(value, str), "null": value is None,

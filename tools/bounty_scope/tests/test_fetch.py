@@ -138,6 +138,18 @@ class Snapshot(Case):
         self.assertEqual((self.take() / "bounty_table.json").read_text().strip(), "null")
         self.assertEqual(self.api.count("bounty_table"), 1)
 
+    def test_everything_is_on_the_disk_before_the_snapshot_gets_its_name(self):
+        synced, rename = [], Path.rename
+
+        def renamed(part, target):
+            for file in (part, *part.iterdir()):
+                self.assertIn(file.stat().st_ino, synced, file)
+            return rename(part, target)
+        with mock.patch.object(os, "fsync", lambda fd: synced.append(os.fstat(fd).st_ino)), \
+                mock.patch.object(Path, "rename", renamed):
+            self.take()
+        self.assertEqual(synced[-1], self.folder.stat().st_ino)
+
     def test_a_second_sync_in_the_same_second_changes_nothing(self):
         before = (self.take() / "meta.json").read_text()
         with self.assertRaises(fetch.FetchFailed):
@@ -236,6 +248,42 @@ class Failures(Case):
             self.api.put("program", (status, {"data": {}}))
             self.fails("program")
             self.assertEqual(len(self.api.asked), 1)
+
+    def test_a_table_that_changes_while_it_is_read(self):
+        self.api.put("bounty_table", (409, {}), (409, {}), None)
+        fetch.shutil.rmtree(self.take())
+        self.assertEqual(self.api.count("bounty_table"), 3)
+        for source, times in (("bounty_table", 3), ("program", 1)):
+            self.api = Api()
+            self.api.put(source, (409, {}))
+            self.assertEqual(self.fails(source), "status 409")
+            self.assertEqual(self.api.count(source), times)
+
+    def test_the_log_of_requests_outlives_a_failed_sync(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        log = Path(folder.name, "requests.jsonl")
+        log.touch()
+
+        def logged():
+            return [json.loads(line) for line in log.read_text().splitlines()]
+
+        def get(url, headers):
+            self.assertEqual(len(logged()), before + len(self.api.asked))  # each at once
+            return self.api(url, headers)
+        for bad, times in ((503, b"no"), 3), (fetch.Refused("the answer is too long"), 1):
+            before, self.api = len(logged()), Api()
+            self.api.put("weaknesses", bad)
+            with self.assertRaises(fetch.FetchFailed):
+                fetch.take("acme", self.folder, get=get, core=None, now=NOW, log=log)
+            new = logged()[before:]
+            self.assertEqual([r["url"] for r in new], [url for url, _ in self.api.asked])
+            self.assertEqual([r["status"] for r in new],
+                             [200] * 3 + [bad[0] if isinstance(bad, tuple) else 0] * times)
+        before, self.api = len(logged()), Api()
+        snapshot = fetch.take("acme", self.folder, get=get, core=None, now=NOW, log=log)
+        self.assertEqual(json.loads((snapshot / "meta.json").read_text())["requests"],
+                         logged()[before:])
 
     def test_answers_that_are_no_data(self):
         for body in (b"", b"<html>", b"[" * 100_000, b"\xff\xfe", b"[]", b"3", b'{"data": []}',
