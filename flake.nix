@@ -174,20 +174,45 @@
         };
       });
 
-      checks = forAllSystems (pkgs: {
-        guards =
-          pkgs.runCommand "guard-tests"
-            {
-              nativeBuildInputs = [
-                pkgs.jq
-                pkgs.python3
-              ];
-            }
-            ''
-              bash ${./.claude}/hooks/test-guards.sh
-              touch $out
-            '';
-      });
+      checks = forAllSystems (
+        pkgs:
+        let
+          # The tests also start the commands by their name, and a build has no
+          # /usr/bin/env for them.
+          test =
+            name: command:
+            pkgs.runCommand name
+              {
+                nativeBuildInputs = [
+                  pkgs.jq
+                  pkgs.python3
+                ];
+                src = lib.fileset.toSource {
+                  root = ./.;
+                  fileset = lib.fileset.unions [
+                    ./.claude/hooks
+                    ./.claude/settings.json
+                    ./tools
+                  ];
+                };
+                # For the tests that talk to a server of their own.
+                __darwinAllowLocalNetworking = true;
+              }
+              ''
+                cp -r "$src" work
+                chmod -R u+w work
+                cd work
+                patchShebangs tools
+                ${command}
+                touch $out
+              '';
+        in
+        {
+          guards = test "guard-tests" "bash .claude/hooks/test-guards.sh";
+          path-guard = test "path-guard-tests" "python3 -I .claude/hooks/test-path-guard.py";
+          bounty-scope = test "bounty-scope-tests" "python3 -I tools/bounty_scope/tests/run.py";
+        }
+      );
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt-tree);
     };

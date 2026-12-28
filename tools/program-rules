@@ -1,0 +1,12 @@
+#!/usr/bin/env -S python3 -I
+"""Shows the rules and lets the user decide what waits. See bounty_scope/program.py."""
+
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.append(str(Path(__file__).resolve().parent))
+
+from bounty_scope.program import main  # noqa: E402
+
+sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,104 @@
+{
+  "about": "Words are regular expressions, matched as whole words on lines that text.normalise made: lower case, no markdown. A type's words are taken out of the line once found, so the order counts: a special type stands before the general one. 'core' is the verdict of HackerOne's core ineligible list. A type is on a program's list when its own or its parent's CWE is.",
+
+  "methods": {
+    "ai-tools": {
+      "silence": "unclear",
+      "tools": [],
+      "words": ["(?<![\\w.@/-])ai(?!\\.\\w|@|-?\\d)", "a\\.i", "gen(erative)?[- ]?ai", "artificial intelligence", "llms?", "language models?", "machine learning", "(chat)?gpt(-?\\d\\S*)?", "claude", "copilot", "gemini", "agentic", "(autonomous|coding) agents?", "confidential\\w*", "non-?disclosure", "nda", "(shar(e|ed|ing)|send|sent|upload|submit|past(e|ing)|transmit|disclos(e|ed|ing)|provid(e|ed|ing)|expos(e|ed|ing))\\w*( \\S+){0,8} (third[- ]part(y|ies)|(external|outside) (services?|tools?|providers?|part(y|ies)))"]
+    },
+    "automated-scanning": {
+      "silence": "unclear",
+      "tools": ["nuclei", "httpx", "katana", "arjun", "dnsx", "ffuf", "intruder"],
+      "words": ["automat(e|ed|ion|ing)", "scann(er|ers|ing|ed)", "scans?", "crawl(er|ers|ing)?", "spider(s|ing)?", "fuzz(er|ers|ing)?", "bots?", "script(s|ed|ing)", "nuclei", "httpx", "katana", "nessus", "acunetix", "nikto", "sqlmap", "intruder", "mass[- ](test\\w*|requests?)"]
+    },
+    "brute-force": {
+      "silence": "unclear",
+      "tools": ["ffuf", "intruder"],
+      "words": ["brute[- ]?forc\\w*", "credential[- ]stuffing", "password[- ]spray\\w*", "dictionary attacks?", "fuzz(er|ers|ing)?", "(guess|enumerat)(e|es|ing|ion)( \\w+){0,3} (passwords?|credentials?|ids?|accounts?|user\\w*|emails?|tokens?)", "intruder", "word ?lists?"]
+    },
+    "dos": {
+      "silence": "banned", "core": "banned",
+      "tools": [],
+      "words": ["(?<!self-)d?dos", "denial[- ]of[- ]services?", "(load|stress|performance|volume|volumetric)[- ]test\\w*", "flood\\w*", "(resource|memory|cpu) exhaustion", "excessive (\\w+ )?(traffic|requests?|load)", "(affect|degrad|disrupt|impact|interrupt)\\w*( \\w+){0,4} (availability|services?|performance)", "mail ?bomb\\w*"]
+    },
+    "social-engineering": {
+      "silence": "banned", "core": "banned",
+      "tools": [],
+      "words": ["social(ly)?[- ]engineer\\w*", "(spear[- ]?)?phish\\w*", "vishing", "smishing", "pretexting", "impersonat\\w*"]
+    },
+    "manual": {
+      "silence": "allowed",
+      "tools": ["curl", "repeater", "browser"],
+      "words": ["manual(ly)? (\\w+ )?(test|hack|verif|explor|pentest)\\w*", "(stop|pause|paused|pausing|suspend|suspended|suspending|cease|halt) (\\w+ ){0,3}testing", "testing( \\w+){0,4} (is|are) (\\w+ )?(paused|suspended|closed|halted|not \\w+|prohibited|forbidden)", "(do not|don't|must not|may not|never|refrain from|no) (\\w+ ){0,2}(any|all|further|active) (\\w+ )?test(s|ing)?"]
+    },
+    "code-review": {
+      "silence": "allowed",
+      "tools": ["semgrep", "codeql"],
+      "words": ["(source |binary )?code (review|analysis|audit)\\w*", "revers(e|ed|ing)[- ]engineer\\w*", "decompil\\w*", "disassembl\\w*", "static (code )?analysis"]
+    },
+    "test-accounts": {
+      "silence": "allowed",
+      "tools": [],
+      "words": ["(test|testing|own|personal|demo|dummy|multiple|additional|fake|trial) accounts?", "(creat|regist)\\w+( \\S+){0,4} accounts?", "sign(ing)?[- ]?ups?", "accounts? (that )?you (own|control|created?)"]
+    }
+  },
+
+  "rate": ["rate[- ]?limit\\w*", "throttl\\w*", "requests? per", "requests? rate", "per (second|minute)", "rps"],
+
+  "types": {
+    "self-xss": {"parent": "xss", "core": "not_rewarded", "words": ["self[- ]?(inflicted[- ])?xss", "self[- ]cross[- ]site[- ]scripting", "self[- ]exploitation"]},
+    "dom": {"parent": "xss", "cwe": ["cwe-1321"], "words": ["dom[- ](based )?(xss|cross[- ]site[- ]scripting|clobbering|injection)", "dom clobbering", "prototype pollution", "post ?message\\w*"]},
+    "html-injection": {"core": "not_rewarded", "cwe": ["capec-148", "cwe-451"], "words": ["(html|text|content) injection", "content[- ]spoof\\w*"]},
+    "csv-injection": {"core": "not_rewarded", "cwe": ["cwe-1236"], "words": ["(csv|formula|excel|spreadsheet)[- ]injection"]},
+    "xss": {"cwe": ["cwe-79", "cwe-80", "cwe-83", "cwe-87", "cwe-692"], "words": ["xss", "cross[- ]?site[- ]script\\w*"]},
+    "csrf-login-logout": {"parent": "csrf", "core": "not_rewarded", "words": ["(log[- ]?(in|out)|unauthenticated|anonymous)([ /]+(and|or|log[- ]?(in|out)))* ([cx]srf|cross[- ]?site request forger\\w*)", "([cx]srf|cross[- ]?site request forger\\w*)( \\S+){0,6} (log[- ]?(in|out)|(no|non|without)[- ]sensitive|harmless|unauthenticated|anonymous)"]},
+    "websocket": {"parent": "csrf", "cwe": ["cwe-1385"], "words": ["web ?sockets?", "cswsh"]},
+    "csrf": {"cwe": ["cwe-352"], "words": ["[cx]srf", "cross[- ]?site request forger\\w*"]},
+    "clickjacking": {"core": "not_rewarded", "cwe": ["cwe-1021", "capec-103"], "words": ["click[- ]?jack\\w*", "ui[- ]redress\\w*"]},
+    "tabnabbing": {"core": "not_rewarded", "cwe": ["cwe-1022"], "words": ["(reverse )?tab[- ]?nabb\\w*"]},
+    "broken-link-hijack": {"core": "not_rewarded", "words": ["broken[- ]links?( hijack\\w*)?"]},
+    "open-redirect": {"core": "not_rewarded", "cwe": ["cwe-601"], "words": ["open[- ]redirect\\w*", "unvalidated redirect\\w*"]},
+    "cors": {"core": "not_rewarded", "cwe": ["cwe-942"], "words": ["cors", "cross[- ]origin resource sharing"]},
+    "security-headers": {"core": "not_rewarded", "words": ["security[- ]headers?", "missing( \\S+){0,4} headers?", "content[- ]security[- ]policy", "csp", "hsts", "strict-transport-security", "x-(frame-options|content-type-options|xss-protection)", "referrer-policy"]},
+    "cookie-flags": {"core": "not_rewarded", "cwe": ["cwe-614", "cwe-1004", "cwe-1275"], "words": ["cookies?( \\S+){0,6} (flags?|attributes?|httponly|samesite)", "httponly", "samesite", "cookie handling"]},
+    "email-auth": {"core": "not_rewarded", "words": ["spf", "dkim", "dmarc", "bimi", "e-?mail (security|authentication|spoofing)"]},
+    "llm-ai": {"cwe": ["cwe-1427", "cwe-1426"], "words": ["prompt[- ]injection\\w*", "(llm|ai|model|chatbot|assistant) (\\w+ ){0,2}(jail ?break\\w*|hallucinat\\w*|vulnerabilit\\w*)", "jail ?break\\w* (\\w+ ){0,3}(llm|ai|model|chatbot|assistant)s?", "hallucinat\\w*"]},
+    "mobile-hardening": {"core": "not_rewarded", "words": ["(ssl|tls|certificate)[- ]pinning", "jail ?br[eo]ak\\w*", "root(ed)?[- ](detection|devices?)", "(code |binary )?obfuscation", "binary protections?"]},
+    "tls-config": {"core": "not_rewarded", "words": ["(ssl|tls)([/ ]+(ssl|tls))? (\\w+ ){0,2}(config\\w*|ciphers?|versions?|best practices?|issues?)", "(weak|insecure) (ssl|tls|ciphers?)( \\w+)?", "cipher suites?"]},
+    "version-disclosure": {"core": "not_rewarded", "words": ["versions? (number )?(disclos|number|info|expos)\\w*", "banner (grabb|identif|disclos)\\w*", "fingerprinting"]},
+    "verbose-errors": {"core": "not_rewarded", "cwe": ["cwe-209"], "words": ["(descriptive|verbose|detailed) errors?( messages?)?", "error (messages?|pages?)", "stack ?traces?"]},
+    "user-enumeration": {"cwe": ["cwe-203", "cwe-204"], "words": ["(user ?(name)?|account|e-?mail)s? enumeration", "enumerat\\w+ (of )?(\\w+ )?(user|account|e-?mail)\\w*"]},
+    "rate-limit-missing": {"core": "not_rewarded", "cwe": ["cwe-307", "cwe-799"], "words": ["(missing|lack of|lacking|no|absent|insufficient|bypass\\w*) (\\w+ ){0,3}rate[- ]?limit\\w*", "rate[- ]?limit\\w* (issue|bypass|vulnerabilit|finding|bug)\\w*", "(issue|vulnerabilit|finding|bug)\\w* (\\w+ ){0,3}rate[- ]?limit\\w*"]},
+    "physical-attack": {"core": "banned", "words": ["physical (\\w+ ){0,3}(facilit|offic|building|data ?cent|propert|premis)\\w*"]},
+    "physical-access": {"core": "not_rewarded", "cwe": ["cwe-300"], "words": ["physical (access|attacks?|security)", "mitm", "man[- ]in[- ]the[- ]middle"]},
+    "spam": {"core": "banned", "words": ["spam\\w*", "(e-?mail|sms|message|form|notification)s? (bomb|flood)\\w*"]},
+    "dos-bug": {"core": "banned", "cwe": ["cwe-400", "cwe-770", "cwe-730", "cwe-674", "cwe-834", "cwe-1333", "cwe-776"], "words": ["(?<!self-)d?dos", "denial[- ]of[- ]services?", "(resource|memory|cpu) (exhaustion|consumption)", "redos", "excessive (\\w+ )?(traffic|requests?)"]},
+    "subdomain-takeover": {"words": ["(sub)?domain take[- ]?overs?", "dangling (dns|cnames?|records?)( records?)?"]},
+
+    "idor": {"parent": "access-control", "cwe": ["cwe-639"], "words": ["idors?", "insecure direct object ref\\w*", "bola", "broken object[- ]level authori[sz]ation"]},
+    "privilege-escalation": {"parent": "access-control", "cwe": ["cwe-269", "cwe-266", "cwe-268", "cwe-250", "capec-233"], "words": ["privilege[- ]escalat\\w*", "escalat\\w+ (of )?privileges?"]},
+    "graphql": {"parent": "access-control", "words": ["graph ?ql"]},
+    "access-control": {"cwe": ["cwe-284", "cwe-285", "cwe-862", "cwe-863", "cwe-1220"], "words": ["access[- ]controls?( bypass\\w*)?", "(broken|improper|missing|incorrect|insufficient) authori[sz]ation", "authori[sz]ation (bypass|flaw|issue|vulnerabilit)\\w*"]},
+    "saml": {"parent": "auth-bypass", "words": ["saml"]},
+    "oauth": {"parent": "auth-bypass", "words": ["oauth\\d*", "openid( connect)?", "oidc"]},
+    "session": {"cwe": ["cwe-384", "cwe-613"], "words": ["session (fixation|management|hijack\\w*|expir\\w*|invalidation|handling|timeouts?)"]},
+    "auth-bypass": {"cwe": ["cwe-287", "cwe-288", "cwe-290", "cwe-294", "cwe-303", "cwe-304", "cwe-305", "cwe-306", "cwe-640"], "words": ["(authentication|auth|login|2fa|mfa|otp) bypass\\w*", "bypass\\w* (\\w+ ){0,3}(authentication|login|2fa|mfa|otp)", "(broken|improper|missing) authentication", "account take[- ]?overs?"]},
+    "ssrf": {"cwe": ["cwe-918"], "words": ["ssrf", "server[- ]?side request forger\\w*"]},
+    "business-logic": {"cwe": ["cwe-840", "cwe-841"], "words": ["business[- ]logic( \\w+)?", "logic (flaw|error|bug)s?"]},
+    "file-upload": {"cwe": ["cwe-434"], "words": ["(unrestricted |malicious |arbitrary )?file[- ]uploads?"]},
+    "race-condition": {"cwe": ["cwe-362", "cwe-367"], "words": ["race conditions?"]},
+    "sqli": {"cwe": ["cwe-89", "cwe-564", "cwe-943"], "words": ["(no)?sql[- ]?injections?", "sqli"]},
+    "rce": {"cwe": ["cwe-77", "cwe-78", "cwe-88", "cwe-94", "cwe-95", "cwe-96", "cwe-1336"], "words": ["rce", "remote code execution", "(command|code|template) injection", "ssti"]},
+    "deserialization": {"cwe": ["cwe-502"], "words": ["(insecure |unsafe )?deseriali[sz]ation"]},
+    "xxe": {"cwe": ["cwe-611"], "words": ["xxe", "xml external entit\\w*"]},
+    "path-traversal": {"cwe": ["cwe-22", "cwe-23", "cwe-35", "cwe-36", "cwe-73", "cwe-98"], "words": ["(path|directory) traversal", "(local|remote) file (inclusion|read)", "lfi"]},
+    "request-smuggling": {"cwe": ["cwe-444"], "words": ["(http )?request smuggling", "desync( attacks?)?"]},
+    "crlf": {"cwe": ["cwe-93", "cwe-113"], "words": ["crlf( injection)?", "(http )?response splitting"]},
+    "leaked-credentials": {"cwe": ["cwe-798", "cwe-522", "cwe-259"], "words": ["(leaked|exposed|compromised|stolen|breached) (\\w+ ){0,2}(credentials?|passwords?|keys?|secrets?|tokens?)", "credential (leaks?|dumps?)", "hard-?coded (credentials?|passwords?)"]},
+    "info-disclosure": {"cwe": ["cwe-200", "cwe-201", "cwe-359", "cwe-497", "cwe-532", "cwe-538", "cwe-548"], "words": ["information (disclos|expos|leak)\\w*", "(sensitive )?data (expos|leak)\\w*"]},
+    "known-cve": {"cwe": ["cwe-1104", "cwe-1395"], "words": ["(known|published|public|publicly disclosed) (\\w+ ){0,2}(cves?|vulnerabilit\\w*)", "cves?(-\\d+)*", "(outdated|vulnerable|third[- ]party) (components?|librar\\w*|dependenc\\w*)", "(zero|0)[- ]?days?"]},
+    "memory-corruption": {"cwe": ["cwe-119", "cwe-120", "cwe-121", "cwe-122", "cwe-124", "cwe-125", "cwe-126", "cwe-127", "cwe-131", "cwe-134", "cwe-190", "cwe-191", "cwe-193", "cwe-415", "cwe-416", "cwe-476", "cwe-787", "cwe-843"], "words": ["(buffer|heap|stack|integer) (over|under)flows?", "memory corruption", "use[- ]after[- ]free", "out[- ]of[- ]bounds (reads?|writes?)"]},
+    "weak-crypto": {"cwe": ["cwe-310", "cwe-319", "cwe-320", "cwe-321", "cwe-323", "cwe-325", "cwe-326", "cwe-327", "cwe-328", "cwe-330", "cwe-338", "cwe-347", "cwe-916"], "words": ["weak (crypto|encrypt|hash)\\w*", "cryptograph\\w+ (issue|weakness|flaw)\\w*"]}
+  }
+}

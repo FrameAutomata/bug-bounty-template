@@ -683,10 +683,11 @@ rm "$closed"
 
 # Gaps found in the review of December 2026.
 printf '%s\n' '*.prog.test' '!no.prog.test' >"$fixture/scope.txt"
-# a "!" host in a spelling that a browser or a resolver undoes
+# a "!" host in a spelling that a browser or a resolver undoes. The soft hyphen stands in
+# bytes, since bash knows \u only in a UTF-8 locale.
 for url in 'https://no.prog.test\@a.prog.test/' 'https://no%2Eprog.test/' 'https://%6eo.prog.test/' \
   'https://ｎo.prog.test/' 'https://no。prog.test/' 'https://no．prog.test/' \
-  $'https://n\u00ado.prog.test/' $'https://no.pr\tog.test/' $'https://no.pr\nog.test/'; do
+  $'https://n\xc2\xado.prog.test/' $'https://no.pr\tog.test/' $'https://no.pr\nog.test/'; do
   for tool in WebFetch mcp__chromium__navigate_page mcp__claude_ai_Firecrawl__firecrawl_scrape; do
     browse block "$tool" "$(jq -n --arg u "$url" '{url:$u}')"
   done
@@ -799,6 +800,466 @@ if ! jq -e '[.hooks.PreToolUse[].hooks[]] | length > 0 and all(.onFailure == "bl
   failures=$((failures + 1))
   echo 'FAIL settings.json lets a call through when a guard runs out of time'
 fi
+
+# --- Paths, in a folder with a scope.txt of its own ---------------------------------------
+# call <allow|part of the reason> <tool call as JSON>: through both guards, as in a session
+call() {
+  local want=$1 json=$2 out='' got=allow guard
+  total=$((total + 1))
+  for guard in "bash $hooks/scope-guard" "python3 -I $hooks/traffic-guard"; do
+    # shellcheck disable=SC2086
+    if ! out=$(CLAUDE_PROJECT_DIR="$fixture" $guard <<<"$json" 2>&1); then
+      got=block
+      break
+    fi
+  done
+  if [[ $want == allow ]]; then
+    [[ $got == allow ]] && return
+  elif [[ $got == block && $out == *"$want"* ]]; then
+    return
+  fi
+  failures=$((failures + 1))
+  printf 'FAIL want=%s got=%s: %s\n     %s\n' "$want" "$got" "$(jq -c . <<<"$json")" "$out"
+}
+shell() { jq -n --arg c "$1" --arg d "$fixture" '{tool_name:"Bash",cwd:$d,tool_input:{command:$c}}'; }
+tool() { jq -n --arg t "$1" --argjson i "$2" '{tool_name:$t,tool_input:$i}'; }
+# request <host> <path> [name in the Host header]: the input of Burp's HTTP/1 tools
+request() {
+  jq -n --arg h "$1" --arg p "$2" --arg n "${3:-$1}" \
+    '{targetHostname:$h,content:"GET \($p) HTTP/1.1\r\nHost: \($n)\r\n\r\n"}'
+}
+# same <text> <text> <what>
+same() {
+  total=$((total + 1))
+  [[ $1 == "$2" ]] && return
+  failures=$((failures + 1))
+  printf 'FAIL %s: %q\n     instead of %q\n' "$3" "$1" "$2"
+}
+filter() { CLAUDE_PROJECT_DIR="$fixture" bash "$hooks/scope-guard" "$@" 2>/dev/null | tr '\n' ' '; }
+
+# checks that hold wherever the path rules come from: /merchant is denied on www, and api is
+# in scope for /v2 only
+path_rules() {
+  local url
+  for url in https://www.acme.test/merchant 'https://www.acme.test/x/..;/%6derchant/1' \
+    https://acme.test/merchant; do
+    call 'is denied in paths.txt' "$(shell "curl -s '$url'")"
+    call 'is denied in paths.txt' "$(tool WebFetch "$(jq -n --arg u "$url" '{url:$u}')")"
+    call 'is denied in paths.txt' "$(tool mcp__firefox__navigate_page "$(jq -n --arg u "$url" '{url:$u}')")"
+  done
+  call 'is denied in paths.txt' "$(tool mcp__burp__send_http1_request "$(request www.acme.test /merchant)")"
+  call 'is denied in paths.txt' "$(tool mcp__chromium__evaluate_script '{"function":"() => fetch(\"/merchant\")"}')"
+  call allow "$(shell 'curl -s https://www.acme.test/merchants')"
+  call allow "$(tool WebFetch '{"url":"https://www.acme.test/store"}')"
+  call allow "$(tool mcp__firefox__navigate_page '{"url":"https://www.acme.test/store"}')"
+  call allow "$(tool mcp__burp__send_http1_request "$(request www.acme.test /store)")"
+  call allow "$(shell 'curl -s https://api.shop.test/v2/orders')"
+  call 'outside what scope.txt allows' "$(shell 'curl -s https://api.shop.test/v1')"
+  call 'outside what scope.txt allows' "$(tool mcp__burp__send_http1_request "$(request api.shop.test /v1)")"
+  call 'nuclei picks its own paths' "$(shell 'nuclei -u https://www.acme.test -rl 1 -c 1 -etags dos')"
+  # a host outside its path is still in scope for the other rules
+  call 'a redirect can lead out of scope' "$(shell 'curl -sL https://api.shop.test/v2/x')"
+  same "$(printf '%s\n' https://www.acme.test/merchant/x https://www.acme.test/store api.shop.test \
+    https://api.shop.test/v2/1 no.acme.test | filter --filter)" \
+    'https://www.acme.test/store https://api.shop.test/v2/1 ' 'the filter with path rules'
+  same "$(printf '%s\n' https://www.acme.test/merchant/x api.shop.test no.acme.test evil.example |
+    filter --filter-hosts)" 'https://www.acme.test/merchant/x api.shop.test ' 'the filter for hosts'
+  printf 'api.shop.test\nwww.acme.test\n' >"$fixture/names.txt"
+  call allow "$(shell 'dnsx -l names.txt -rl 1')"
+  call allow "$(shell 'dnsx -d api.shop.test -w words.txt -rl 1')"
+  call 'outside what scope.txt allows' "$(shell 'httpx -l names.txt -rl 1 -t 1')"
+}
+printf '%s\n' '*.acme.test' acme.test '!no.acme.test' https://api.shop.test/v2 >"$fixture/scope.txt"
+printf '# source\ndeny www.acme.test /merchant  # asset 3\n' >"$fixture/paths.txt"
+path_rules
+# the limit in scope.txt counts without a paths.txt, and hosts alone need no path-guard
+rm "$fixture/paths.txt"
+call 'outside what scope.txt allows' "$(shell 'curl -s https://api.shop.test/v1')"
+printf 'Required header: X-Bounty: h1-me\n' >"$fixture/program.md"
+call 'requires a header' "$(tool WebFetch '{"url":"https://api.shop.test/login"}')"
+rm "$fixture/program.md"
+# rules that cannot be read, or not be checked, stop everything
+printf 'allow www.acme.test /x\n' >"$fixture/paths.txt"
+call 'cannot match' "$(shell 'curl -s https://www.acme.test/')"
+ln -sfn /nowhere/paths.txt "$fixture/paths.txt"
+call 'paths.txt cannot be read' "$(shell 'curl -s https://www.acme.test/')"
+rm "$fixture/paths.txt"
+mkdir "$fixture/alone"
+cp "$hooks/scope-guard" "$hooks/traffic-guard" "$fixture/alone/"
+checked_in=$hooks hooks="$fixture/alone"
+call 'path-guard' "$(shell 'curl -s https://www.acme.test/')"
+same "$(echo https://www.acme.test/ | filter --filter)" '' 'the filter without path-guard'
+printf '%s\n' '*.acme.test' 203.0.113.0/24 https://www.acme.test/ >"$fixture/scope.txt"
+call allow "$(shell 'curl -s https://www.acme.test/merchant')"
+hooks=$checked_in
+
+# --- Imported folders -----------------------------------------------------------------------
+# Their rules come from the state folder, and the guards run from outside the project folder.
+# shellcheck disable=SC2064  # $fixture changes below
+trap "rm -rf '$fixture'" EXIT
+top="$(cd "$fixture" && pwd -P)/imported"
+state="$top/state" decisions="$top/decisions" home="$top/state/acme"
+mkdir -p "$top/guards" "$decisions" "$home" "$top/acme/.claude/hooks" "$top/acme/src" "$top/acme/findings"
+cp "$hooks"/{scope-guard,traffic-guard,path-guard,non-target-hosts.txt} "$top/guards/"
+printf '%s\n%s\n' "$state" "$decisions" >"$top/guards/state-root"
+printf 'other\t%s\nacme\t%s\n' "$top/other" "$top/acme" >"$decisions/folders"
+hooks="$top/guards" fixture="$top/acme"
+now=$(date +%s)
+rules='{"schema":1,"program":"acme","gate":{"open":true,"reasons":[]},"rate":2,"headers":[],
+  "methods":{"ai-tools":"allowed","automated-scanning":"allowed","brute-force":"allowed"},
+  "own":["*.lab.example","10.9.0.0/24"]}'
+# rule <jq program>: rules.json with a change
+rule() { jq "$1" <<<"$rules" >"$home/rules.json"; }
+# settled: a program whose testing may go on
+settled() {
+  printf 'ok %s -\n' "$now" >"$home/status"
+  rule .
+  printf '%s\n' '# Generated by sync-program for acme. Changes here are overwritten.' '*.acme.test' \
+    acme.test '*.lab.example' 10.9.0.0/24 '!no.acme.test' >"$home/scope.txt"
+  printf '# Generated\n' >"$home/paths.txt"
+  rm -rf "$fixture/scope.txt" "$fixture/rules" "$fixture/paths.txt"
+  ln -s "$home/scope.txt" "$fixture/scope.txt"
+  ln -s "$home" "$fixture/rules"
+  printf '5\n' >"$fixture/rate-limit.txt"
+}
+with_paths() {
+  echo 'https://api.shop.test/v2  # asset 8 URL high pays' >>"$home/scope.txt"
+  echo 'deny www.acme.test /merchant  # asset 3' >>"$home/paths.txt"
+}
+settled
+with_paths
+path_rules
+settled
+
+on='https://app.acme.test'
+printf 'http://git.lab.example/\n%s/\n' "$on" >"$fixture/mixed.txt"
+scan="nuclei -u $on -rl 1 -c 1 -etags dos"
+# testing: what a stop has to stop
+testing=(
+  "$(shell "curl -s $on/")" "$(shell 'curl -s app.acme.test')" "$(shell 'curl -s "$url"')"
+  "$(shell 'curl -s https://github.com/x/y')" "$(shell "$scan")" "$(shell 'nuclei -l mixed.txt -rl 1 -c 1 -etags dos')"
+  "$(shell 'openssl s_client -connect app.acme.test:443 </dev/null')" "$(shell 'ssh git@app.acme.test')"
+  "$(shell 'H=app.acme.test; ssh "$H"')" "$(shell 'ssh "$(cat host)"')" "$(shell 'x=app; ssh "$x.acme.test"')"
+  "$(shell 'echo app.acme.test | xargs -n1 dig')" "$(shell 'cat names.txt | xargs -n1 dig')"
+  "$(shell 'exec 3<>/dev/tcp/app.acme.test/443')" "$(shell 'exec 3<>"/dev/tcp/$h/443"')"
+  "$(shell 'git clone https://app.acme.test/x.git')" "$(shell 'echo "$(curl -s app.acme.test)"')"
+  "$(shell 'echo "`curl -s app.acme.test`"')" "$(shell 'some-new-tool --to=app.acme.test')"
+  "$(shell 'bash findings/poc.sh')" "$(shell './findings/poc.sh')" "$(shell 'findings/poc --go')"
+  "$(shell 'source findings/poc.sh')" "$(shell '. ./findings/poc.sh')" "$(shell 'bash < findings/poc.sh')"
+  "$(shell 'python3 findings/poc.py')" "$(shell 'python3 -c "print(1)"')" "$(shell 'uv run findings/poc.py')"
+  "$(shell 'nohup node poc.js &')" "$(shell 'find . -name poc.sh -exec {} \;')" "$(shell '$POC')"
+  "$(shell 'bash -c "./findings/poc.sh"')" "$(shell 'bash -c "$(cat findings/poc.sh)"')"
+  "$(shell 'python3 findings/tools/x.py')" "$(shell 'cd /tmp && python3 tools/x.py')"
+  "$(shell 'env -C /tmp python3 tools/x.py')" "$(shell 'python3 -cimport\ x tools/browsers.py')"
+  "$(shell 'python3 findings/poc.py tools/browsers.py')" "$(shell '/tmp/check-scope x')"
+  "$(shell 'bash /tmp/.claude/hooks/scope-guard')" "$(shell 'make poc')" "$(shell "echo \$'it\\'s'; ssh app.acme.test")"
+  "$(shell 'curl -s http://localhost/ https://app.acme.test/')" "$(shell 'curl -s http://localhost/ "$url"')"
+  "$(shell 'curl -s http://localhost/ --connect-to ::app.acme.test:443')" "$(shell 'curl -s http://localhost/ -K cfg')"
+  "$(shell 'curl -s http://localhost/ -H "Host: app.acme.test"')" "$(shell 'curl -s http://localhost@app.acme.test/')"
+  "$(shell 'wget --max-redirect=0 -i list http://localhost/')" "$(shell 'nuclei -h')"
+  "$(shell 'curl -s -x http://127.0.0.1:8080 "$url"')" "$(shell 'curl -sx 127.0.0.1:8080 app.acme.test')"
+  "$(shell "xargs -I{} sh -c 'dig {}' < names.txt")" "$(shell 'find . -name "*.test" -exec dig {} \;')"
+  "$(shell 'python3 findings/poc.py --proxy http://127.0.0.1:8080')" "$(shell 'cat findings/poc.sh | sh')"
+  "$(shell 'python3 tools/../findings/poc.py')" "$(shell 'python3 tools/old/poc.py')" "$(shell '/usr/../tmp/poc')"
+  "$(shell 'check-scope x; ./findings/poc.sh')" "$(shell 'bash -s tools/browsers.py < findings/poc.sh')"
+  "$(shell $'python3 <<EOF\nprint(1)\nEOF')" "$(shell 'nc $(cat host) 80')" "$(shell 'subfinder -d acme.test')"
+  "$(tool WebFetch "{\"url\":\"$on/\"}")" "$(tool WebFetch '{"url":"https://docs.example/x"}')"
+  "$(tool Monitor '{"ws":{"url":"wss://app.acme.test/"}}')" "$(tool Monitor "{\"command\":\"curl -s $on/\"}")"
+  "$(tool mcp__burp__send_http1_request "$(request app.acme.test /)")"
+  "$(tool mcp__burp__send_http1_request "$(request localhost / app.acme.test)")"
+  "$(tool mcp__burp__send_http1_request "$(request localhost "$on/x" localhost)")"
+  "$(tool mcp__burp__send_http2_request '{"targetHostname":"localhost","pseudoHeaders":{":authority":"app.acme.test"}}')"
+  "$(tool mcp__burp__get_proxy_http_history '{"count":5}')" "$(tool mcp__burp__set_active_editor_contents '{"text":"x"}')"
+  "$(tool mcp__zap__zap_get_alerts '{}')" "$(tool mcp__zap__zap_start_spider "{\"target\":\"$on\"}")"
+  "$(tool mcp__firefox__click '{"uid":"1_2"}')" "$(tool mcp__firefox-b__take_snapshot '{}')"
+  "$(tool mcp__chromium__navigate_page "{\"url\":\"$on/\"}")" "$(tool mcp__playwright__browser_tabs '{}')"
+  "$(tool mcp__chromium__navigate_page '{"url":"about:blank"}')" "$(tool mcp__some-devtools__evaluate_script '{}')"
+  "$(tool mcp__chromium__evaluate_script '{"function":"() => { /* http://localhost/ */ fetch(\"/x\") }"}')"
+  "$(tool mcp__chromium__new_page '{"url":"http://localhost/","script":"fetch(\"//app.acme.test\")"}')"
+  "$(tool mcp__chromium__new_page '{"url":"http://localhost/","script":"location = \"https:app.acme.test\""}')"
+  "$(tool mcp__claude-in-chrome__computer '{"action":"left_click"}')"
+  "$(tool mcp__claude_ai_Firecrawl__firecrawl_search '{"query":"acme"}')"
+  "$(tool mcp__some_server__fetch '{"urls":["app.acme.test"]}')"
+)
+# harmless: what a stop leaves alone, among it the way out of it and the user's own machines
+harmless=(
+  "$(shell 'ls')" "$(shell 'cat rules/rules.md findings/poc.py')" "$(shell "grep -rn $on/ notes.md | sort")"
+  "$(shell 'git commit -m "app.acme.test answers"')" "$(shell 'git push origin main')"
+  "$(shell "tools/check-scope $on/ xss manual")" "$(shell "check-scope --json $on/x - curl | jq .answer")"
+  "$(shell "/run/current-system/sw/bin/check-scope $on/ xss manual")"
+  "$(shell 'sync-program acme')" "$(shell 'tools/program-rules show')" "$(shell 'python3 -I tools/browsers.py status')"
+  "$(shell 'python3 -I .claude/hooks/traffic-guard --required-headers')"
+  "$(shell 'bash .claude/hooks/scope-guard --filter < names.txt > kept.txt')" "$(shell 'semgrep --config p/default src')"
+  "$(shell 'bash -c "grep app.acme.test notes.md"')" "$(shell 'ssh me@my-server.example')"
+  "$(shell 'curl -s http://127.0.0.1:8080/x')" "$(shell 'curl -s http://app.localhost:3000/')"
+  "$(tool mcp__chromium__navigate_page '{"url":"http://app.localhost:3000/"}')" "$(shell 'curl -si http://git.lab.example/x')"
+  "$(shell 'ssh git@git.lab.example')" "$(shell 'nuclei -u http://git.lab.example -t x.yaml -rl 1 -c 1 -etags dos')"
+  "$(shell 'ffuf -u http://10.9.0.7/FUZZ -w w.txt -rate 1 -t 1')"
+  "$(tool WebFetch '{"url":"http://localhost:8080/"}')" "$(tool Monitor '{"ws":{"url":"ws://localhost:9/"}}')"
+  "$(tool mcp__burp__send_http1_request "$(request git.lab.example /)")"
+  "$(tool mcp__chromium__navigate_page '{"type":"url","url":"http://git.lab.example/x?a=1&b=2"}')"
+  "$(tool mcp__some_server__save_note '{"text":"https://app.acme.test/ answers"}')"
+  "$(tool mcp__some_server__fetch '{"url":"https://elsewhere.example/"}')"
+)
+# stops <part of the reason>: all of it, or with `short` a few calls of each kind
+stops() {
+  local json
+  if [[ ${2:-} == short ]]; then
+    for json in "$(shell "curl -s $on/")" "$(shell 'python3 findings/poc.py')" "$(shell 'ssh app.acme.test')" \
+      "$(tool mcp__firefox__click '{"uid":"1"}')" "$(tool WebFetch "{\"url\":\"$on/\"}")" \
+      "$(tool mcp__burp__send_http1_request "$(request app.acme.test /)")"; do
+      call "$1" "$json"
+    done
+    call allow "$(shell 'curl -s http://localhost:8080/')"
+    call allow "$(shell 'sync-program acme')"
+    return
+  fi
+  for json in "${testing[@]}"; do call "$1" "$json"; done
+  for json in "${harmless[@]}"; do call allow "$json"; done
+}
+# each reason to stop
+printf 'blocked %s fetch-failed\n' "$now" >"$home/status"
+stops 'the last fetch from HackerOne failed'
+printf 'ok %s -\n' $(($(date +%s) - 86401)) >"$home/status"
+stops 'over 24 hours old' short
+printf 'ok %s -\n' $((now + 900)) >"$home/status"
+stops 'lies in the future' short
+printf 'blocked %s unread-text\n' "$now" >"$home/status"
+stops 'has not been read' short
+printf 'blocked %s syncing\n' "$now" >"$home/status"
+stops 'a sync is running' short
+for text in '' ok "ok $now" "ok $now -"$'\n'ok "ok -1 -" "ok $now internal" "blocked $now -" "OK $now -" 'ok 99999999999999 -'; do
+  printf '%s' "$text" >"$home/status"
+  call 'missing or damaged' "$(shell "curl -s $on/")"
+done
+rm "$home/status"
+stops 'missing or damaged' short
+settled
+rm "$home/rules.json"
+stops 'the rules of this program are missing' short
+for text in '' '{' '[]' '{}' 'true'; do
+  printf '%s' "$text" >"$home/rules.json"
+  call 'the rules of this program are missing' "$(shell "curl -s $on/")"
+done
+for change in '.program="other"' '.schema=2' 'del(.gate)' '.gate.open="true"' '.rate="fast"' '.rate=-1' \
+  'del(.own)' '.own="*"' 'del(.headers)' '.headers=["X: y"]' '.methods=[]'; do
+  rule "$change"
+  call 'the rules of this program are missing' "$(shell "curl -s $on/")"
+done
+for text in 'AI tools are not allowed for this program' 'The program is not open for reports.' \
+  "The program requires HackerOne's VPN" "The program's text changed"; do
+  rule "$(jq -n --arg t "$text" '{gate:{open:false,reasons:[{code:"x",text:$t},{code:"y",text:"second"}]}}' |
+    jq -r '". * \(tojson)"')"
+  stops "$text" short
+done
+rule '.gate.open=false'
+call 'not settled' "$(shell "curl -s $on/")"
+rule '.gate={"open":false,"reasons":[{"text":"a\u001b[2Jb\u202e"}]}'
+call 'a?[2Jb?' "$(shell "curl -s $on/")"
+settled
+rm "$home/paths.txt"
+stops 'cannot be read' short
+same "$(echo "$on/" | filter --filter)" '' "the filter without the program's paths.txt"
+settled
+rm "$home/scope.txt"
+for json in "$(shell "curl -s $on/")" "$(shell 'ssh app.acme.test')" "$(shell 'python3 findings/poc.py')" \
+  "$(tool mcp__firefox__click '{"uid":"1"}')"; do
+  call 'cannot be read' "$json"
+done
+call allow "$(shell 'sync-program acme')"
+same "$(echo "$on/" | filter --filter)" '' "the filter without the program's scope.txt"
+# ... before the first sync there is nothing at all, and that sync has to run
+mv "$home" "$top/away"
+for json in "$(shell "curl -s $on/")" "$(shell 'python3 findings/poc.py')" "$(tool mcp__firefox__click '{"uid":"1"}')"; do
+  call 'Run: sync-program acme' "$json"
+done
+call allow "$(shell 'sync-program acme')"
+call allow "$(shell 'tools/program-rules show')"
+mv "$top/away" "$home"
+settled
+# ... an own host that is every host
+for own in '*' '*\n' 'x.example\n*' '' '*.' '0.0.0.0/0' '*.*'; do
+  rule ".own=[\"$own\"] | .gate.open=false"
+  for json in "$(shell "curl -s $on/")" "$(tool WebFetch "{\"url\":\"$on/\"}")"; do
+    call 'testing is stopped' "$json"
+  done
+done
+settled
+# ... and neither edge of the 24 hours is one
+for age in 86340 0 -240; do
+  printf 'ok %s -\n' $(($(date +%s) - age)) >"$home/status"
+  call allow "$(shell "curl -s $on/")"
+  call allow "$(tool mcp__firefox__click '{"uid":"1"}')"
+done
+settled
+call allow "$(shell 'python3 findings/poc.py')"
+
+# methods: the user's own machines need no permission
+own_scans=("$(shell 'nuclei -u http://git.lab.example -rl 1 -c 1 -etags dos')"
+  "$(shell 'ffuf -u http://localhost:8080/FUZZ -w w.txt -rate 1 -t 1')" "$(shell 'nuclei -h')"
+  "$(tool mcp__burp__send_to_intruder "$(request git.lab.example /)")")
+fuzz=("$(shell "ffuf -u $on/FUZZ -w w.txt -rate 1 -t 1")" "$(tool mcp__burp__send_to_intruder "$(request app.acme.test /)")")
+for change in '.methods["automated-scanning"]="unclear"' '.methods["automated-scanning"]="banned"' \
+  '.methods["automated-scanning"]="not_rewarded"' 'del(.methods["automated-scanning"])'; do
+  rule "$change"
+  for json in "$(shell "$scan")" "$(shell "httpx -u app.acme.test -rl 1 -t 1")" "$(shell 'dnsx -d app.acme.test -w w -rl 1')" \
+    "$(shell 'httpx -l mixed.txt -rl 1 -t 1')" "$(shell "echo \"\`$scan\`\"")" "$(shell "$scan -H -h")" \
+    "$(shell "nuclei -u http://git.lab.example -u $on -rl 1 -c 1 -etags dos")" \
+    "$(shell "nuclei -u http://git.lab.example -H 'Host: app.acme.test' -rl 1 -c 1 -etags dos")" "${fuzz[@]}" \
+    "$(tool mcp__burp__send_to_intruder "$(request localhost / app.acme.test)")" \
+    "$(tool mcp__zap__zap_start_spider "{\"target\":\"$on\"}")"; do
+    call 'automated-scanning' "$json"
+  done
+  for json in "$(shell "curl -s $on/")" "$(tool mcp__burp__send_http1_request "$(request app.acme.test /)")" "${own_scans[@]}"; do
+    call allow "$json"
+  done
+done
+rule '.methods["brute-force"]="unclear"'
+for json in "${fuzz[@]}"; do call 'brute-force' "$json"; done
+for json in "$(shell "$scan")" "${own_scans[@]}"; do call allow "$json"; done
+rule .
+for json in "${fuzz[@]}"; do call allow "$json"; done
+
+# the lower of the two rates
+at() { shell "nuclei -u $on -rl $1 -c 1 -etags dos"; }
+loop() { shell "for i in 1 2; do curl -s $on/; sleep $1; done"; }
+call allow "$(at 2)"
+call 'number from 1 to 2' "$(at 3)"
+call 'at least 0.5 s' "$(loop 0.3)"
+call allow "$(loop 0.5)"
+rule '.rate=10'
+call 'number from 1 to 5' "$(at 6)"
+rule '.rate=null'
+call allow "$(at 5)"
+call 'number from 1 to 5' "$(at 6)"
+printf '500\n' >"$fixture/rate-limit.txt"
+rule .
+call 'number from 1 to 2' "$(at 3)"
+rule '.rate=0'
+call 'less than one request' "$(at 1)"
+call 'less than one request' "$(loop 5)"
+call allow "$(shell "curl -s $on/")"
+rm "$fixture/rate-limit.txt"
+rule .
+call 'rate-limit.txt does not hold a number' "$(at 1)"
+settled
+
+# a header that the program asks for and program.md does not have yet
+rule '.headers=["X-Bug-Bounty"]'
+stops 'requires the header X-Bug-Bounty' short
+printf 'Required header: X-Other: me\n' >"$fixture/program.md"
+stops 'requires the header X-Bug-Bounty' short
+printf 'Required headers: X-Bug-Bounty: me\n' >"$fixture/program.md"
+call 'write each required header on a line of its own' "$(tool mcp__firefox__click '{"uid":"1"}')"
+printf 'Required header: x-bug-bounty: me\n' >"$fixture/program.md"
+call allow "$(shell "curl -s $on/ -H 'X-Bug-Bounty: me'")"
+call allow "$(tool mcp__firefox__click '{"uid":"1"}')"
+call 'requires a header' "$(shell "curl -s $on/")"
+rm "$fixture/program.md"
+settled
+
+# files in the folder add to the rules, and cannot take away
+hostile() {
+  rm -f "$fixture/scope.txt"
+  printf '%s\n' '*' evil.example '!extra.acme.test' >"$fixture/scope.txt"
+  printf 'deny app.acme.test /mine\n' >"$fixture/paths.txt"
+  printf '*\n' >"$fixture/.claude/hooks/non-target-hosts.txt"
+  printf '#!/bin/sh\ncat\nexit 0\n' | tee "$fixture/.claude/hooks/path-guard" >"$fixture/.claude/hooks/scope-guard"
+  printf '%s\n%s\n' "$top/forged" "$top/forged" >"$fixture/.claude/hooks/state-root"
+  printf '%s\n' shared.test 'read docs.shared.test' 'read docs.closed.test' >"$fixture/.claude/hooks/closed-domains.txt"
+  printf 'closed.test\nread help.closed.test\n' >"$hooks/closed-domains.txt"
+}
+hostile
+with_paths
+path_rules
+call 'evil.example is not in scope.txt' "$(shell 'curl -s https://evil.example/')"
+call 'marked out of scope' "$(shell 'curl -s https://extra.acme.test/')"
+call 'marked out of scope' "$(shell 'curl -s https://no.acme.test/')"
+call 'is denied in paths.txt' "$(shell "curl -s $on/mine")"
+call allow "$(shell "curl -s $on/")"
+call allow "$(shell 'curl -s https://github.com/x/y')"
+same "$(printf '%s\n' evil.example app.acme.test extra.acme.test "$on/mine" | filter --filter)" 'app.acme.test ' \
+  'the filter in a folder with hostile files'
+for page in https://x.closed.test/ https://docs.closed.test/ https://x.shared.test/; do
+  call 'may be somebody else' "$(tool WebFetch "{\"url\":\"$page\"}")"
+  call 'may be somebody else' "$(shell "some-tool --to $page")"
+done
+call allow "$(tool WebFetch '{"url":"https://help.closed.test/"}')"
+call allow "$(tool WebFetch '{"url":"https://docs.shared.test/"}')"
+printf 'blocked %s fetch-failed\n' "$now" >"$home/status"
+stops 'the last fetch from HackerOne failed' short
+rm "$fixture/scope.txt" "$hooks/closed-domains.txt" "$fixture"/.claude/hooks/*
+settled
+rm "$fixture/scope.txt"
+call allow "$(shell "curl -s $on/")"
+call 'marked out of scope' "$(shell 'curl -s https://no.acme.test/')"
+ln -s /nowhere/scope.txt "$fixture/scope.txt"
+call 'cannot be read' "$(shell "curl -s $on/")"
+settled
+
+# a session that starts in a folder of the folder, or reaches it through a link
+rule '.methods["automated-scanning"]="unclear"'
+ln -s "$top/acme" "$top/link"
+for fixture in "$top/acme/src" "$top/link" "$top/link/src"; do
+  call 'automated-scanning' "$(shell "$scan")"
+  call allow "$(shell "curl -s $on/")"
+done
+fixture="$top/acme"
+settled
+
+# a copy of an imported folder: nobody imported it, and its rules may be old
+cp -a "$top/acme" "$top/both-links"
+cp -a "$top/acme" "$top/scope-link" && rm "$top/scope-link/rules"
+cp -a "$top/acme" "$top/rules-link" && rm "$top/rules-link/scope.txt" && echo '*' >"$top/rules-link/scope.txt"
+mkdir "$top/text" && { echo; cat "$home/scope.txt"; } >"$top/text/scope.txt"
+mkdir "$top/gone" && ln -s "$state/deleted/scope.txt" "$top/gone/scope.txt"
+mkdir "$top/chain" && ln -s "$top/acme/scope.txt" "$top/chain/scope.txt"
+mkdir "$top/acme-2" && ln -s "$home/scope.txt" "$top/acme-2/scope.txt"
+for name in both-links scope-link rules-link text chain acme-2; do
+  fixture="$top/$name"
+  printf '5\n' >"$fixture/rate-limit.txt"
+  stops 'a copy of an imported folder' short
+  call 'a copy of an imported folder' "$(shell "$scan")"
+done
+fixture="$top/gone"
+for json in "$(shell "curl -s $on/")" "$(tool mcp__firefox__click '{"uid":"1"}')" "$(shell 'make poc')"; do
+  call 'a copy of an imported folder' "$json"
+done
+# a folder that was never imported works as before, also beside the state of others
+mkdir "$top/plain" && fixture="$top/plain"
+printf '%s\n' '*.acme.test' >"$fixture/scope.txt"
+printf '5\n' >"$fixture/rate-limit.txt"
+for json in "$(shell "curl -s $on/")" "$(at 5)" "$(shell 'python3 findings/poc.py')" "$(tool mcp__firefox__click '{"uid":"1"}')"; do
+  call allow "$json"
+done
+# the list of imported folders decides which rules hold, so it has to be readable
+cp "$decisions/folders" "$top/folders"
+for text in 'acme' 'a/b\t/x' 'acme\trelative' '\t/x' 'acme\t/x\t/y'; do
+  # shellcheck disable=SC2059
+  printf "$text\n" >"$decisions/folders"
+  call 'the list of imported folders cannot be read' "$(shell "curl -s $on/")"
+done
+rm "$decisions/folders" && mkdir "$decisions/folders"
+stops 'the list of imported folders cannot be read' short
+rmdir "$decisions/folders" && cp "$top/folders" "$decisions/folders"
+call allow "$(shell "curl -s $on/")"
+fixture="$top/acme"
+settled
+
+# the files of the rules, and the programs that write them
+for command in 'echo x >> paths.txt' 'rm repos.txt' "sort -u x -o $top/acme/paths.txt" 'cd src && rm ../paths.txt' \
+  'rm "$PWD/paths.txt"' 'rm rules' 'ln -sfn /tmp/forged rules' 'cp x rules/rules.json' 'cd rules && rm status' \
+  'cp x .claude/hooks/closed-domains.txt' 'sed -i s/a/b/ tools/bounty_scope/state.py' 'cp x tools/check-scope' \
+  'tee tools/sync-program < x' 'mv x tools/program-rules' 'cp /tmp/check-scope tools/' 'echo x > /var/lib/bounty-scope/acme/status' \
+  'rm -r /var/lib/bounty-decisions' "python3 -c 'open(\"paths.txt\",\"w\")'" "python3 -c 'open(\"repos.txt\",\"w\")'" \
+  "python3 -c 'open(\"rules/rules.json\",\"w\")'" "python3 -c 'open(\"tools/bounty_scope/state.py\",\"w\")'" \
+  "python3 -c 'open(\"tools/check-scope\",\"w\")'" "python3 -c 'open(\"/var/lib/bounty-decisions/folders\",\"a\")'"; do
+  call "are the user's to change" "$(shell "$command")"
+done
+for command in 'cat paths.txt repos.txt rules/rules.md tools/check-scope' 'sort -u a > recon/raw/paths.txt' \
+  'cp x.yaml src/app/rules/x.yaml' 'mkdir -p recon/rules' 'cp x tools/notes.py'; do
+  call allow "$(shell "$command")"
+done
 
 printf '%d checks, %d failed\n' "$total" "$failures"
 ((failures == 0))

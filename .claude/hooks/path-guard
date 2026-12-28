@@ -1,0 +1,851 @@
+#!/usr/bin/env python3
+"""Path rules for scope-guard, which decides on hosts and then hands the call to this.
+
+  path-guard --scope FILE [--paths FILE]... [--filter | --check URL | --list]
+
+scope.txt: an in-scope URL with a path, such as https://app.example.com/api, limits its
+host to that path, unless another entry has the whole host.
+paths.txt: `deny <host> <path>  # source` or `unclear <host> <path>  # source`. It can only
+take away. A rule for a host also covers its www name, and the reverse.
+
+Servers decode, clean and cut a path in different ways, so every reading of it counts:
+one reading under a deny blocks, and all of them must be under an allowed path.
+
+Without a mode it reads a hook's tool call on stdin: exit 0 lets the call go on, exit 2
+blocks it with the reason on stderr. --filter keeps the lines of a target list that pass.
+--check prints ok, deny, unclear or outside, then the host, the path and the source.
+--list prints the rules.
+
+It reads text. What a script sends, a path that a program puts together by itself, and
+where a click, a form or a redirect leads, it cannot see. Any error blocks.
+"""
+
+import argparse
+import collections
+import functools
+import ipaddress
+import itertools
+import json
+import math
+import os
+import re
+import runpy
+import signal
+import sys
+import types
+import unicodedata
+
+ROUNDS, READINGS, LONGEST = 5, 256, 8192
+PLAIN = re.compile(r"(/[A-Za-z0-9_~-]+(\.[A-Za-z0-9_~-]+)*)*/?")
+# Slashes that NFKC leaves as they are.
+SLASHES = str.maketrans("\u2215\u2044\u29f8\u2216\u29f5", "/////")
+HOST = re.compile(r"[a-z0-9._*-]*|[0-9a-f:.]+")
+RULE_HOST = re.compile(r"[a-z0-9_*-]+(\.[a-z0-9_*-]+)+")
+# In the patterns that search a text, the part that looks back keeps a long word without
+# a match from taking minutes.
+RANGE = re.compile(r"(?<!\d)\d+(?:\.\d+){3}/\d+")
+NAME = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+")
+URL = re.compile(r"""(?<![\w+.-])[\w+.-]+://(?:(?!,[\w+.-]+://)[^\s"'<>`])+""")
+FULL_URL = re.compile(r"[\w+.-]+://")
+# Browsers and curl also take `https:host` and `https:///host`, and pages `//host`.
+SCHEME = re.compile(r"(?i)(?:http|ws)s?:[/\\]*|[\w+.-]+://|[/\\]{2,}")
+# A shell word that may be an address: a scheme, a host in a variable, or a bare host.
+ADDRESS = re.compile(SCHEME.pattern + r"|\[|[^/?#=:]*[$`{]"
+                     r"|(?:[^/\s]*@)?[\w.%-]+(?::[^/]*)?(?:[/\\].*)?$", re.S)
+BARE_ADDRESS = re.compile(r"(?:[^/\s]*@)?[\w%-]+(?:\.[\w%-]+)+\.?(?::\d*)?/")
+GIT_ADDRESS = re.compile(r"(?:[\w.-]+@)?([\w-]+(?:\.[\w-]+)+):(?!//)/*(.+)")
+REPO_NAME = re.compile(r"[\w.%-]*/[\w.%/-]+")
+QUOTED_PATH = re.compile(r"""["'`](/[^\s"'`<>]*)""")
+ADDRESS_KEY = re.compile(r"(?i)(ur[il]|href|link|target|domain|server|host\w*)s?$")
+# What a request line asks for, wherever it stands: a request can hide in a body.
+REQUEST_TARGET = re.compile(r"(?<!\S)((?:/|[\w+.-]+://)\S*)[ \t]+HTTP/\d")
+BROWSERS = re.compile(r"mcp__(firefox|chromium|playwright|claude-in-chrome)"
+                      r"|evaluate|navigat|browser")
+BURP_REQUEST = re.compile(r"mcp__burp__.*(send_|repeater|intruder|editor)")
+CRAWLERS = re.compile(r"mcp__zap__(?!zap_(get|list|read|version|info))|mcp__burp__.*(scan|crawl)")
+
+# On a host with path rules these are refused: they pick their own paths,
+SELF_DRIVEN = {"nuclei", "katana", "arjun", "whatweb", "testssl", "testssl.sh"}
+# or they send bytes that nobody can see here.
+RAW = {"nc", "ncat", "netcat", "telnet", "socat", "grpcurl", "gnutls-cli", "openssl"}
+HTTPX_REFUSED = {"path", "favicon", "screenshot", "ss"}
+FFUF_ALLOWED = {
+    "u", "w", "e", "X", "H", "d", "b", "x", "p", "t", "rate", "timeout", "maxtime",
+    "maxtime-job", "http2", "mc", "ml", "mr", "ms", "mt", "mw", "mmode", "fc", "fl", "fr", "fs",
+    "ft", "fw", "fmode", "o", "of", "od", "or", "s", "v", "c", "ic", "sa", "se", "sf", "json",
+    "noninteractive", "ignore-body", "h", "V"}
+# Options that keep addresses in a file, or follow the links of a page.
+WGET_HIDES = r"-(?:n[a-zA-Z]|[a-mo-zA-Z])*?[iBpemr]|--(input|base|page|exec|conf|recur|mirr)"
+HIDES = {"curl": r"--(conf|vari|expand-)", "wget": WGET_HIDES, "wget2": WGET_HIDES,
+         "aria2c": r"-[iM]|--(input|conf|metalink)"}
+
+Ban = collections.namedtuple("Ban", "verb host path source covers pattern")
+Limit = collections.namedtuple("Limit", "host path covers pattern")
+
+
+class Unreadable(Exception):
+    pass
+
+
+def plain(text):
+    """`text` on one line, with nothing in it that could steer a terminal."""
+    return re.sub(r"[^ -~]", "?", text)
+
+
+def shown(text):
+    return plain(text)[:200]
+
+
+def refuse(message):
+    print(plain(f"path-guard: {message}"), file=sys.stderr)
+    sys.exit(2)
+
+
+# --- reading a path -------------------------------------------------------------------
+
+def unescape(path, keep=""):
+    """One round of % decoding, also of %uXXXX, without the characters in `keep`."""
+    def wide(match):
+        char = chr(int(match[1], 16))
+        return match[0] if char in keep else char
+
+    def byte(match):
+        value = int(match[1], 16)
+        return match[0] if chr(value) in keep else bytes([value])
+
+    try:
+        path = re.sub(r"(?i)%u([0-9a-f]{4})", wide, path)
+        return re.sub(rb"%([0-9A-Fa-f]{2})", byte, path.encode()).decode()
+    except UnicodeError:
+        raise Unreadable("it holds bytes that are not valid UTF-8") from None
+
+
+def without_dots(path):
+    """RFC 3986: the path with its `.` and `..` segments resolved."""
+    kept, segments = [], path.split("/")[1:]
+    for segment in segments:
+        if segment == "..":
+            kept[-1:] = []
+        elif segment != ".":
+            kept.append(segment)
+    if segments[-1:] in (["."], [".."]):
+        kept.append("")
+    return "/" + "/".join(kept)
+
+
+STEPS = (
+    unescape,
+    # A browser resolves `..` while %2f is still encoded, so /a%2fb/%2e%2e/x is /x to it.
+    lambda path: unescape(path, keep="/\\"),
+    lambda path: path.replace("\\", "/"),
+    lambda path: unicodedata.normalize("NFKC", path).translate(SLASHES),
+    lambda path: re.sub(r";[^/]*", "", path),
+    # Windows drops dots and spaces at the end of a name.
+    lambda path: "/".join(s.rstrip(" .") or s.strip(" ") for s in path.split("/")),
+    lambda path: re.sub(r"//+", "/", path),
+    without_dots,
+    lambda path: re.split(r"[?#]", path)[0],
+)
+
+
+@functools.lru_cache(maxsize=1024)
+def readings(path):
+    """Everything a server or a browser may take `path` for: each step may come first,
+    last or not at all."""
+    if PLAIN.fullmatch(path):
+        return {path}
+    if len(path) > LONGEST:
+        raise Unreadable("it is too long")
+    text = path
+    for _ in range(ROUNDS):
+        text = unescape(text)
+    if unescape(text) != text:
+        raise Unreadable("it is encoded too many times")
+    found, new = {path}, [path]
+    while new:
+        reading = new.pop()
+        if not reading.isprintable() or "\ufffd" in reading:
+            raise Unreadable("it has a hidden character")
+        if re.search(r"(?i)%(?!u[0-9a-f]{4}|[0-9a-f]{2})", reading):
+            raise Unreadable("it has a % that starts no escape")
+        fresh = {step(reading) or "/" for step in STEPS} - found
+        found |= fresh
+        new += fresh
+        if len(found) > READINGS:
+            raise Unreadable("it can be read in too many ways")
+    return found
+
+
+# --- reading an address ---------------------------------------------------------------
+
+def plain_host(text):
+    """The host in the first part of an address, or None if it cannot be told."""
+    text = re.sub(r"[\t\r\n]", "", text).rpartition("@")[2]
+    try:
+        host = unicodedata.normalize("NFKC", unescape(text)).replace("\u3002", ".").lower()
+    except Unreadable:
+        return None
+    if host.startswith("["):
+        host = host[1:].partition("]")[0]
+    elif host.count(":") < 2:
+        host = host.partition(":")[0]
+    host = host.rstrip(".")
+    return host if HOST.fullmatch(host) else None
+
+
+def split(address, path_ends="?#"):
+    """(host, path) for each way to read an address. A browser ends the host at a `\\`
+    too, curl does not."""
+    match = SCHEME.match(address)
+    rest = address[match.end():] if match else address
+    found = []
+    for host_ends in (r"[/?#\\]", r"[/?#]"):
+        host = re.split(host_ends, rest, maxsplit=1)[0]
+        path = re.split(f"[{path_ends}]", rest[len(host):], maxsplit=1)[0]
+        found.append((plain_host(host), "/" + path[1:]))
+    return list(dict.fromkeys(found))
+
+
+# --- the rules ------------------------------------------------------------------------
+
+def glob(text, gap):
+    """A regular expression for `text`, whose `*` stand for any run of `gap`. The atomic
+    groups keep a hostile name with many `*` from taking minutes."""
+    first, *rest = map(re.escape, text.split("*"))
+    if not rest:
+        return first
+    return first + "".join(f"(?>{gap}*?{part})" for part in rest[:-1]) + f"{gap}*{rest[-1]}"
+
+
+def in_range(network, host):
+    try:
+        return ipaddress.ip_address(host) in network
+    except ValueError:
+        return False
+
+
+def host_test(entry, across=False):
+    """A function that tells whether a host matches `entry`. As in scope-guard, the `*` of
+    api-*.example.com stays within one label, and with `across` it does not."""
+    if "/" in entry:
+        return functools.partial(in_range, ipaddress.ip_network(entry, strict=False))
+    one_label = not across and entry != "*" and "*" in entry.removeprefix("*.")
+    return re.compile(glob(entry, "[^.]" if one_label else ".")).fullmatch
+
+
+def entries(file):
+    """(line without its comment, comment) for each line that says something. Only a
+    newline ends a line: nothing in a comment may start one."""
+    try:
+        with open(file, "rb") as handle:
+            text = handle.read().decode()
+    except (OSError, UnicodeError) as error:
+        refuse(f"{os.path.basename(file)} cannot be read ({type(error).__name__}). Ask the user.")
+    for line in text.split("\n"):
+        entry, _, comment = line.partition("#")
+        if entry.strip():
+            yield entry.strip(), shown(comment.strip())
+
+
+def odd_path(path):
+    """True for a rule path that is not written in its plainest form."""
+    return (not path.startswith("/") or not path.isprintable()
+            or re.search(r"[%\\;?#\s]|//|/\.\.?(/|$)", path))
+
+
+class Rules:
+    def __init__(self, scope, paths=()):
+        self.whole, self.limits, self.excluded, self.bans = [], [], [], []
+        self.read_scope(scope)
+        for file in paths:
+            self.read_paths(file)
+
+    def read_scope(self, file):
+        for line, _ in entries(file):
+            entry = "".join(line.split())
+            excluded, entry = entry.startswith("!"), entry.removeprefix("!")
+            host, path = (entry, "") if RANGE.fullmatch(entry) else split(entry)[0]
+            limited = not excluded and path.strip("/*") != ""
+            if host is None or limited and odd_path(path) or not excluded and "?" in entry:
+                refuse(f"scope.txt: this guard cannot match {shown(line)}. "
+                       "The user changes the file.")
+            if excluded:
+                self.excluded.append(host_test(host, across=True))
+            elif not limited:
+                self.whole.append(host_test(host))
+            else:
+                # /api/* is what lies below /api, /api is that and /api itself.
+                below = path.endswith("/*")
+                path = path.removesuffix("*") if below else path.rstrip("/")
+                pattern = re.compile(glob(path, "[^/]") + ("" if below else r"(?:/|\Z)"))
+                self.limits.append(Limit(host, path, host_test(host), pattern))
+
+    def read_paths(self, file):
+        for line, comment in entries(file):
+            verb, host, path = (line.split() + [""] * 3)[:3]
+            host = host.lower()
+            path = unicodedata.normalize("NFKC", path).casefold()
+            if (len(line.split()) != 3 or verb not in ("deny", "unclear")
+                    or not RULE_HOST.fullmatch(host) or odd_path(path) or not path.strip("/*")):
+                refuse(f"paths.txt: this guard cannot match {shown(line)}. Write `deny <host> "
+                       "<path>` or `unclear <host> <path>` in plain characters, and a whole host "
+                       "as !host in scope.txt. The user changes the file.")
+            path = re.sub(r"(/\*?)+$", "", path)
+            pattern = re.compile(glob(path, ".") + r"(?![a-z0-9_%-])", re.S)
+            self.bans.append(Ban(verb, host, path, comment, host_test(host, across=True), pattern))
+
+    @functools.lru_cache(maxsize=None)
+    def on(self, host):
+        """The bans and the limits for a host; every ban when the host is not known."""
+        if host is None:
+            return self.bans, []
+        twin = host.removeprefix("www.") if host.startswith("www.") else "www." + host
+        bans = [ban for ban in self.bans if ban.covers(host) or ban.covers(twin)]
+        whole = any(covers(host) for covers in self.whole)
+        return bans, [] if whole else [limit for limit in self.limits if limit.covers(host)]
+
+    def ruled(self, host):
+        """True for a host with path rules, and for one that is not known."""
+        return host is None or any(self.on(host))
+
+    def listed(self, host):
+        return (not any(covers(host) for covers in self.excluded)
+                and (any(covers(host) for covers in self.whole) or bool(self.on(host)[1])))
+
+    def named(self, text):
+        """The hosts with path rules that `text` names, also inside an address range."""
+        found = {name for name in map(str.lower, NAME.findall(text)) if self.ruled(name)}
+        for entry in RANGE.findall(text):
+            try:
+                inside = host_test(entry)
+            except ValueError:  # 1.2.3.4/99 is no range
+                continue
+            found |= {rule.host for rule in self.bans + self.limits
+                      if inside(rule.host) and self.ruled(rule.host)}
+        return sorted(found)
+
+    def judge(self, host, path, testing=True):
+        """(verdict, source). A page beside an allowed path may be opened, not tested."""
+        bans, limits = self.on(host)
+        limits = limits if testing else []
+        if not bans and not limits:
+            return "ok", ""
+        try:
+            found = readings(path)
+        except Unreadable as error:
+            return "unreadable", f"cannot be read: {error}"
+        folded = [reading.casefold() for reading in found]
+        hits = {ban.verb: ban.source for ban in bans if any(map(ban.pattern.match, folded))}
+        for verb in ("deny", "unclear"):
+            if verb in hits:
+                return verb, hits[verb]
+        if limits and not all(any(limit.pattern.match(r) for limit in limits) for r in found):
+            return "outside", "only " + ", ".join(limit.path for limit in limits)
+        return "ok", ""
+
+    def require(self, host, path, testing=True):
+        verdict, source = self.judge(host, path, testing)
+        if verdict == "ok":
+            return
+        place = f"{shown(path)} on {host}" if host else (
+            f"{shown(path)}, on whatever host this goes to (if that has no path rules, write "
+            "the full address),")
+        refuse({
+            "deny": f"{place} is denied in paths.txt ({source}). Do not request it, and do not "
+                    "rephrase the call to get past this check.",
+            "unclear": f"{place} is unclear in the program's rules ({source}). Do not request "
+                       "it; ask the user.",
+            "outside": f"{place} is outside what scope.txt allows there, {source}.",
+            "unreadable": f"{place} {source}. Write the path plainly.",
+        }[verdict])
+
+    def require_open(self, host, path, testing):
+        """Like require, for a path in a script. After a { or $ something is filled in when
+        it runs, so no ban may lie within reach of what comes before."""
+        self.require(host, path, testing)
+        start, *filled_in = re.split(r"[{$]", path, maxsplit=1)
+        if not filled_in or not self.ruled(host):
+            return
+        self.require(host, start, testing)
+        for reading in readings(start):
+            reading = reading.casefold()
+            for ban in self.on(host)[0]:
+                fixed, star, _ = ban.path.partition("*")
+                if fixed.startswith(reading) or star and reading.startswith(fixed):
+                    refuse(f"part of {shown(path)} is filled in when this runs, and it could "
+                           f"become {shown(ban.path)}, which paths.txt lists for {ban.host}. "
+                           "Write each address out in full.")
+
+
+def requests(pairs, hosts=(), headers=(), targets=()):
+    """Every (host, path, testing) that one command or call may ask for. `pairs` are its
+    addresses. `hosts` are other hosts it names, which may get each of the paths. `targets`
+    are what stands in a request line: a path or a whole address."""
+    pairs, hosts, paths, asked = list(pairs), set(hosts), [], []
+    for target in targets:
+        if FULL_URL.match(target):
+            pairs += split(target, path_ends="?")
+        else:
+            paths.append(target.partition("?")[0])
+    for name, value in headers:
+        name, value = name.strip().lower(), value.strip()
+        if name.endswith(("host", "authority")):
+            hosts.add(split(value)[0][0])
+        elif FULL_URL.match(value):
+            testing = not name.endswith(("referer", "origin"))
+            asked += [(host, path, testing) for host, path in split(value)]
+        # Some servers take the path from a header such as X-Original-URL.
+        elif value.startswith("/") or name.endswith(("url", "uri", "path")):
+            path = value.partition("?")[0]
+            paths.append(path if path.startswith("/") else "/" + path)
+    everywhere = hosts | {host for host, _ in pairs}
+    asked += [(host, path, True) for host, path in pairs]
+    asked += [(host, path, True) for host in hosts for _, path in pairs]
+    asked += [(host, path, True) for host in everywhere for path in paths]
+    return asked
+
+
+# --- text and scripts -----------------------------------------------------------------
+
+def check_text(text, rules):
+    """No command may name a denied address, whatever it does with it, as with "!" hosts.
+    One that cannot be read may stand in a `printf` or a note: what connects is checked
+    word by word."""
+    for version in {text, re.sub(r"\\\n|[\"'\\]", "", text)}:
+        for host, path in itertools.chain.from_iterable(map(split, URL.findall(version))):
+            if host and rules.judge(host, path, False)[0] != "unreadable":
+                rules.require(host, path, False)
+
+
+def undone(code):
+    """`code` with its escapes undone: "\\x2fa" is "/a". Browsers drop tabs and line breaks
+    from an address, so they go too."""
+    code = re.sub(r"\\(?:x([0-9A-Fa-f]{2})|u([0-9A-Fa-f]{4})|u\{0*([0-9A-Fa-f]{1,5})\})",
+                  lambda m: chr(int(m[1] or m[2] or m[3], 16)), code)
+    return re.sub(r"\\(.)", r"\1", re.sub(r"\\[tnr\n]|[\t\r\n]", "", code))
+
+
+def check_code(code, hosts, rules, testing):
+    """Judge the addresses in a script, and its quoted paths on each of `hosts`."""
+    for version in (code, undone(code)):
+        # "https://host/" + x is open at the end, like `https://host/${x}`.
+        for text in {version, re.sub(r"""["'`]\s*\+""", "${", version)}:
+            for host, path in itertools.chain.from_iterable(map(split, URL.findall(text))):
+                rules.require_open(host, path, testing)
+            for quoted in QUOTED_PATH.findall(text):
+                for host in hosts:
+                    rules.require_open(host, re.split(r"[?#]", quoted)[0], False)
+                if SCHEME.match(quoted):
+                    for host, path in split(quoted):
+                        rules.require_open(host, path, testing)
+
+
+# --- shell commands -------------------------------------------------------------------
+
+class Shell:
+    """One shell line, read with the parser of the traffic-guard beside this file."""
+
+    def __init__(self, text, cwd, rules):
+        self.rules = rules
+        beside = os.path.join(os.path.dirname(os.path.realpath(__file__)), "traffic-guard")
+        self.parser = types.SimpleNamespace(**runpy.run_path(beside))
+        # In https://host/`cat f` the parser ends the address at the backtick. The $ says
+        # that something follows.
+        self.text = re.sub(r"(`[^`]*`)", r"$\1", text)
+        try:
+            self.commands = self.parser.commands(self.text)
+            known = [(c.name, c.args) for c in self.commands]
+            self.commands += [c for c in self.parser.substituted(self.text)
+                              if (c.name, c.args) not in known]
+        except (ValueError, IndexError):
+            if self.parser.MENTIONS_TRAFFIC.search(text) or rules.named(text):
+                refuse("this command cannot be parsed; simplify the quoting")
+            self.commands = []
+        self.context = self.parser.Context(self.text, self.commands, cwd, cwd)
+
+    def check(self):
+        for match in re.finditer(r"/dev/(?:tcp|udp)/([^/\s]+)", self.text):
+            if self.rules.ruled(split(match[1])[0][0]):
+                self.refuse_raw("/dev/tcp")
+        for i, command in enumerate(self.commands):
+            name, args = command.name, command.args
+            if name in SELF_DRIVEN | self.parser.UNSUPPORTED:
+                self.check_self_driven(command)
+            elif name in RAW:
+                self.check_raw(command)
+            elif name == "ffuf":
+                self.check_ffuf(command)
+            elif name == "httpx":
+                self.check_httpx(command)
+            elif name in self.parser.FETCHERS:
+                self.check_fetcher(command)
+            elif self.parser.INTERPRETER.match(name):
+                inline = self.parser.inline_code(command, self.commands[:i], self.text)
+                code = "\n".join([*args, inline])
+                check_code(code, self.rules.named(code), self.rules, True)
+            elif name == "git":
+                if self.parser.GIT_REMOTE & set(args):
+                    self.check_git(args)
+            elif not self.parser.text_only(command):
+                if name in ("gh", "glab"):  # they take org/name, or an API path, by itself
+                    for arg in filter(REPO_NAME.fullmatch, args):
+                        self.rules.require(None, "/" + arg.lstrip("/"), False)
+                for arg in args:
+                    for word in [arg] if BARE_ADDRESS.match(arg) else URL.findall(arg):
+                        self.require(requests(self.addresses(word)))
+
+    def require(self, asked):
+        for host, path, testing in asked:
+            if self.rules.ruled(host) and (host is None or re.search(r"[$`{}\[\]]", path)):
+                self.refuse_hidden(path if host else "an address")
+            self.rules.require(host, path, testing)
+
+    def refuse_hidden(self, what):
+        refuse(f"{shown(what)}: the host or path cannot be seen here, and this program has path "
+               "rules. Write each address out in the command, or set the variable to plain values "
+               "in the same command. Write a literal $ [ ] { } as % codes.")
+
+    def refuse_raw(self, name):
+        refuse(f"{name}: what this sends cannot be seen here, and the host may have path rules. "
+               "Use curl. For a TLS check alone: openssl s_client ... </dev/null")
+
+    def values(self, name):
+        """The values this line gives to a shell variable; [] when it may have others."""
+        found, settings = [], 0
+        prefixes = self.parser.KEYWORDS | {"export", "local"}
+        for stage in self.parser.stages(self.parser.strip_heredocs(self.text)):
+            words = [w for w in stage.words if w not in prefixes]
+            if words[:3] == ["for", name, "in"]:
+                settings += 1
+                found += words[3:]
+            elif all(re.match(r"\w+=", w) for w in words):
+                given = [w.partition("=")[2] for w in words if w.startswith(name + "=")]
+                settings += len(given)
+                found += given
+        # Any other mention, such as `read name`, may set it too.
+        mentions = len(re.findall(rf"(?<![$\w./{{-]){name}\b", self.text))
+        plain = all(re.fullmatch(r"[\w.%+:@,=/-]+", value) for value in found)
+        return found if plain and settings == mentions else []
+
+    def filled(self, address):
+        """`address` with every value of its variables, or None when one is not known."""
+        names = sorted(set(re.findall(r"\$\{?(\w+)", address)))
+        choices = [self.values(name) for name in names]
+        if not all(choices) or math.prod(map(len, choices)) > 200:
+            return None
+        found = []
+        for picked in itertools.product(*choices):
+            value = dict(zip(names, picked))
+            found.append(re.sub(r"\$(?:\{(\w+)\}|(\w+))", lambda m: value[m[1] or m[2]], address))
+        return None if any("$" in text for text in found) else found
+
+    def addresses(self, word):
+        """The (host, path) pairs of a word; none when it is no address."""
+        address = re.split(r"[?#]", word, maxsplit=1)[0]
+        if not ADDRESS.match(address):
+            return []
+        found = self.filled(address)
+        if found is None:
+            if self.rules.ruled(split(address)[0][0]):
+                self.refuse_hidden(address)
+            return []
+        return [pair for text in found for pair in split(text)]
+
+    def operands(self, command):
+        """The words of a fetcher that are neither options nor their values."""
+        found, skip = [], False
+        for arg in command.args:
+            if skip:
+                skip = False
+            elif not arg.startswith("-"):
+                found.append(arg)
+            elif arg.startswith("--url="):
+                found.append(arg.removeprefix("--url="))
+            else:
+                letters = self.parser.curl_letters(arg) if command.name == "curl" else ""
+                skip = arg in self.parser.VALUE_OPTIONS[command.name] or (
+                    letters == arg[1:] and letters[-1:] in tuple(self.parser.CURL_LETTERS))
+        return found
+
+    def option(self, command, letter, *names):
+        """The values of an option, as -X v, -Xv, -sX v, --request v or --request=v."""
+        found = []
+        for arg, following in zip(command.args, [*command.args[1:], ""]):
+            letters = self.parser.curl_letters(arg) if command.name == "curl" else ""
+            name, equals, value = arg.partition("=")
+            if letter and letters.endswith(letter):
+                found.append(arg[len(letters) + 1:] or following)
+            elif name in names:
+                found.append(value if equals else following)
+        return found
+
+    def headers(self, command):
+        """(name, value) for each word that may be a header, however it is given."""
+        matches = (re.fullmatch(r"(?s)(?:--?\w+=)?([\w-]+):(?!//)(.*)", a) for a in command.args)
+        return [match.groups() for match in matches if match]
+
+    def listed(self, command):
+        """The lines of the target lists that a scanner reads."""
+        lists = self.parser.SCANNERS.get(command.name, {}).get("lists", ())
+        return [line.strip() for flag, value in self.parser.flags(command.args)
+                if flag in lists and "://" not in value and "," not in value
+                for line in self.context.read(value, command, "target list").splitlines()]
+
+    def check_git(self, args):
+        for arg in args:
+            short = GIT_ADDRESS.fullmatch(arg)  # git@host:org/name
+            address = f"ssh://{short[1]}/{short[2]}" if short else arg
+            if FULL_URL.match(address):
+                self.require((host, path, False) for host, path in self.addresses(address))
+
+    def check_fetcher(self, command):
+        name = command.name
+        for arg in command.args:
+            if (re.match(HIDES.get(name, r"(?!)"), arg)
+                    or name == "curl" and "K" in self.parser.curl_letters(arg)):
+                self.refuse_hidden(arg)
+        for value in self.option(command, "H", "--header", "--url"):
+            if value.startswith("@"):  # curl reads these from a file
+                self.refuse_hidden(value)
+        pairs = [pair for word in self.operands(command) for pair in self.addresses(word)]
+        for sent in self.option(command, "T", "--upload-file"):  # curl adds the file's name
+            pairs += [(h, p + os.path.basename(sent)) for h, p in pairs if p.endswith("/")]
+        hosts = [host.lower() for value in self.option(command, "", "--connect-to", "--resolve")
+                 for host in NAME.findall(value)]
+        asked = requests(pairs, hosts, self.headers(command),
+                         self.option(command, "", "--request-target"))
+        for method in self.option(command, "X", "--request", "--method"):
+            if re.search(r"[\s/]", method) and any(self.rules.ruled(host) for host, *_ in asked):
+                refuse("the method holds a space or a slash, so it could carry its own path")
+        self.require(asked)
+
+    def check_httpx(self, command):
+        given = self.parser.flags(command.args)
+        words = [w for n, v in given if n in ("u", "target") for w in v.split(",")]
+        words += [a for a in command.args if FULL_URL.match(a)] + self.listed(command)
+        asked = requests((pair for w in words for pair in self.addresses(w)),
+                         headers=self.headers(command))
+        ruled = [host for host, *_ in asked if self.rules.ruled(host)]
+        for flag in HTTPX_REFUSED & {n for n, _ in given}:
+            if ruled:
+                refuse(f"httpx -{flag} asks for more paths than the addresses it is given, and "
+                       f"{ruled[0]} has path rules. Leave it out.")
+        self.require(asked)
+
+    def check_self_driven(self, command):
+        named = self.rules.named("\n".join([*command.args, *self.listed(command)]))
+        if named:
+            refuse(f"{command.name} picks its own paths, and {named[0]} has path rules. Use curl "
+                   "with each address written out, or ffuf with a word list that passes.")
+
+    def check_raw(self, command):
+        if command.name == "openssl" and (
+                not {"s_client", "s_time"} & set(command.args)
+                or ("<", "/dev/null") in command.stage.redirects):
+            return
+        if self.rules.named(" ".join(command.args)) or any("$" in a for a in command.args):
+            self.refuse_raw(command.name)
+
+    def check_ffuf(self, command):
+        given = self.parser.flags(command.args)
+        pairs = [pair for n, v in given if n == "u" for pair in self.addresses(v)]
+        asked = requests(pairs, headers=self.headers(command))
+        if not any(self.rules.ruled(host) for host, *_ in asked):
+            return
+        for flag, _ in given:
+            if flag not in FFUF_ALLOWED:
+                refuse(f"ffuf -{shown(flag)} can add requests that this check does not see, and "
+                       "the host has path rules. Leave it out.")
+        lists = [v for n, v in given if n == "w"]
+        file, _, keyword = lists[0].rpartition(":") if lists and ":" in lists[0] else (
+            "".join(lists[:1]), "", "FUZZ")
+        fuzzed = [ask for ask in asked if keyword in ask[1]]
+        self.require(ask for ask in asked if ask not in fuzzed)
+        if not fuzzed:
+            return
+        if len(lists) != 1 or "," in file:
+            refuse("on a host with path rules, give ffuf exactly one word list (-w)")
+        words = self.context.read(file, command, "word list").split("\n")
+        endings = ["", *(e for n, v in given if n == "e" for e in v.split(","))]
+        bad = []
+        for word, ending in itertools.product(words, endings):
+            for host, path, testing in fuzzed:
+                path = re.split(r"[?#]", path.replace(keyword, word + ending))[0]
+                if self.rules.judge(host, path, testing)[0] != "ok":
+                    bad.append(shown(path)[:60])
+        if bad:
+            refuse(f"{len(bad)} of the paths from {shown(file)} are not allowed (for example "
+                   f"{', '.join(bad[:3])}). Write the full address of each word to a file, run it "
+                   "through `bash .claude/hooks/scope-guard --filter`, and make the list from "
+                   "what is left.")
+
+
+# --- other tools ----------------------------------------------------------------------
+
+def strings(value, key=""):
+    """(key, text) for every string in a tool call."""
+    if isinstance(value, dict):
+        for name, inner in value.items():
+            yield from strings(inner, name)
+    elif isinstance(value, list):
+        for inner in value:
+            yield from strings(inner, key)
+    elif isinstance(value, str):
+        yield key, value
+
+
+def check_address(address, rules):
+    """An address as a browser takes it: `/x` alone goes to a host that is not named."""
+    address = re.sub(r"[\t\r\n]", "", address).strip()
+    if address.startswith("/") and not SCHEME.match(address):
+        address = "https://$" + address
+    for host, path in split(address):
+        rules.require(host, path, False)
+
+
+def check_page(request, rules):
+    """Any string in the call may be a script, for a page on a host that is not named."""
+    for _, text in strings(request):
+        check_code(text, [None], rules, False)
+
+
+def check_crawl(tool, request, rules):
+    """These find their own pages, some of them on the subdomains too."""
+    text = " ".join(text for _, text in strings(request))
+    named = rules.named(text)
+    for name in map(str.lower, NAME.findall(text)):
+        named += [r.host for r in rules.bans + rules.limits if r.host.endswith("." + name)]
+    if named:
+        refuse(f"{tool} picks its own pages, and {named[0]} has path rules. Open single pages.")
+
+
+def check_burp(tool, request, rules):
+    """Requests that Burp sends or keeps. Its extension reads a written-out \\n as a line
+    break, drops \\r, written out or not, and lets a `path` header replace :path."""
+    editor = "editor" in tool
+    hosts = {split(request["targetHostname"])[0][0] if "targetHostname" in request else None}
+    raw = request.get("text" if editor else "content")
+    if raw is None:
+        fields = [(name.strip().lower().lstrip(":"), value)
+                  for part in ("pseudoHeaders", "headers")
+                  for name, value in request.get(part, {}).items()]
+        first = [value for name, value in fields if name == "path"] or [""]
+        headers = [field for field in fields if field[0] != "path"]
+        bodies = [request.get("requestBody", "")]
+    else:
+        sent = re.sub(r"\\r|\r", "", raw.replace("\\n", "\n")).lstrip()
+        lines = re.sub(r"\n[ \t]+", " ", sent).split("\n")
+        line = re.fullmatch(r"\S+[ \t]+(\S+)[ \t]+HTTP/[\d.]+[ \t]*", lines[0])
+        first = [line[1] if line else ""]
+        headers = [text.split(":", 1) for text in lines[1:] if ":" in text]
+        bodies = [raw, sent]
+    unread = [text for text in first if not text.startswith("/") and not FULL_URL.match(text)]
+    targets = [text for text in first if text not in unread]
+    targets += [found for body in bodies for found in REQUEST_TARGET.findall(body)]
+    asked = requests([], hosts, headers, targets)
+    hosts |= {host for host, *_ in asked}
+    if unread and not editor and any(map(rules.ruled, hosts)):
+        refuse("the path of this request cannot be read, and the host has path rules. Write the "
+               "request line as `GET /path HTTP/1.1`, or give HTTP/2 a :path.")
+    for host, path, testing in asked:
+        if "\u00a7" in path and rules.ruled(host):
+            refuse("a payload position in the path can reach a denied path. Put it in the query "
+                   "or the body, or send each path by itself.")
+        rules.require(host, path, testing)
+
+
+def check_call(call, rules):
+    tool, request = call["tool_name"], call["tool_input"]
+    if tool in ("Bash", "Monitor") and request.get("command"):
+        check_text(request["command"], rules)
+        Shell(request["command"], call.get("cwd") or os.getcwd(), rules).check()
+    elif (BURP_REQUEST.match(tool)
+          or tool.startswith("mcp__burp__") and "targetHostname" in request):
+        check_burp(tool, request, rules)
+    elif CRAWLERS.match(tool):
+        check_crawl(tool, request, rules)
+    elif "firecrawl" in tool.lower():
+        one_page = tool.endswith("scrape") or (
+            "search" in tool and '"scrape' not in json.dumps(request).lower())
+        (check_page(request, rules) if one_page else check_crawl(tool, request, rules))
+    elif BROWSERS.search(tool):
+        check_page(request, rules)
+    # WebFetch, a Monitor socket, and any other server, of which only the addresses count.
+    for key, text in strings(request):
+        if ADDRESS_KEY.search(key):
+            check_address(text, rules)
+
+
+# --- the other modes ------------------------------------------------------------------
+
+def passes(line, rules):
+    if re.search(r"[\s\\]", line):
+        return False
+    if RANGE.fullmatch(line):  # a scanner asks each address in it for /
+        return all(rules.judge(host, "/")[0] == "ok" for host in rules.named(line))
+    return all(host and rules.judge(host, path)[0] == "ok" for host, path in split(line))
+
+
+def filter_targets(rules):
+    lines = [raw.removesuffix(b"\r") for raw in sys.stdin.buffer.read().split(b"\n")]
+    lines = [raw for raw in lines if raw and not raw.startswith(b"#")]
+    kept = [raw for raw in lines if passes(raw.decode(errors="replace"), rules)]
+    sys.stdout.buffer.writelines(raw + b"\n" for raw in kept)
+    print(f"path-guard: kept {len(kept)}, dropped {len(lines) - len(kept)}", file=sys.stderr)
+
+
+def check_url(url, rules):
+    """The strictest answer over all readings. A host that scope.txt does not list, or
+    excludes, is outside."""
+    strictest, answers = ("deny", "unclear", "outside", "ok"), []
+    for host, path in split(url):
+        if not host:
+            refuse(f"{shown(url)} has no host that can be read")
+        verdict, source = rules.judge(host, path)
+        if verdict == "ok" and not rules.listed(host):
+            verdict, source = "outside", "scope.txt does not list this host"
+        answers.append(("deny" if verdict == "unreadable" else verdict, host, path, source))
+    print("\t".join(map(shown, min(answers, key=lambda answer: strictest.index(answer[0])))))
+
+
+def list_rules(rules):
+    for ban in rules.bans:
+        print("\t".join(map(shown, (ban.verb, ban.host, ban.path, ban.source))))
+    for limit in rules.limits:
+        if limit in rules.on(limit.host)[1]:
+            print("\t".join(map(shown, ("allow", limit.host, limit.path, ""))))
+
+
+def main():
+    options = argparse.ArgumentParser(prog="path-guard", add_help=False, allow_abbrev=False)
+    options.add_argument("--scope", required=True)
+    options.add_argument("--paths", action="append", default=[])
+    mode = options.add_mutually_exclusive_group()
+    mode.add_argument("--filter", action="store_true")
+    mode.add_argument("--check", metavar="URL")
+    mode.add_argument("--list", action="store_true")
+    given = options.parse_args()
+    rules = Rules(given.scope, given.paths)
+    if given.filter:
+        filter_targets(rules)
+    elif given.check is not None:
+        check_url(given.check, rules)
+    elif given.list:
+        list_rules(rules)
+    else:
+        # Dying of the alarm blocks the call; a hook that runs out of time may not.
+        signal.alarm(60)
+        call = json.loads(sys.stdin.buffer.read())
+        if rules.bans or rules.limits:
+            check_call(call, rules)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit as stop:  # nothing in here ends the run to let a call through
+        if stop.code != 2:
+            refuse("the check ended early; failing closed")
+        raise
+    except BaseException as error:  # any other exit code could let the call run
+        refuse(f"internal error ({type(error).__name__}: {shown(str(error))}); failing closed")

@@ -1,0 +1,12 @@
+#!/usr/bin/env -S python3 -I
+"""Fetches a program's rules from HackerOne and applies them. See bounty_scope/service.py."""
+
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.append(str(Path(__file__).resolve().parent))
+
+from bounty_scope.service import sync_main  # noqa: E402
+
+sys.exit(sync_main(sys.argv[1:]))

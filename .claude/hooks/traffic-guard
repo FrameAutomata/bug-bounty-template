@@ -16,6 +16,9 @@ whom:
   - no further agent is started, and no container gets at the rest of the machine
   - no command that could connect names a host under a domain in closed-domains.txt,
     unless scope.txt lists it
+  - in an imported folder, the program's rules (scope-guard reads them): while they are
+    old, unread or closed to testing nothing is sent and no script runs, and scanners need
+    the program's permission. The user's own machines stay open.
 
 Exit 0 hands the call back to the permission rules; exit 2 blocks it. It reads
 the command as text, so it catches forgotten and wrong flags. It cannot see the
@@ -32,6 +35,7 @@ import re
 import subprocess
 import sys
 
+HERE = os.path.dirname(os.path.realpath(__file__))
 # Agents that only read and write files (see .claude/agents/).
 OFFLINE_AGENTS = {"mythos-auditor", "haiku-triage", "sonnet-reporter"}
 
@@ -147,14 +151,28 @@ ADDRESS_KEYS = {"url", "urls", "uri", "href", "host", "hostname", "domain", "dom
 # Tools that fetch on their own, past Burp and its header rules.
 UNPROXIED = re.compile(
     r"WebFetch|mcp__(claude-in-chrome|playwright)__.*|mcp__.*[Ff]irecrawl.*__.*")
+# Paths from the project folder. Names that recon also uses count only at its top.
 PROTECTED = re.compile(
-    r"(^|/)(scope\.txt|rate-limit\.txt|program\.md)$"
+    r"(^|/)(scope\.txt|rate-limit\.txt|program\.md|closed-domains\.txt)$"
     r"|(^|/)\.claude(/(hooks|agents|settings[^/]*\.json)(/|$)|/?$)"
-    r"|(^|/)opencode\.jsonc?$|(^|/)\.opencode(/|$)")  # OpenCode's side of the guards
+    r"|(^|/)opencode\.jsonc?$|(^|/)\.opencode(/|$)"  # OpenCode's side of the guards
+    r"|^(paths|repos)\.txt$|^rules(/|$)|^/var/lib/bounty-(scope|decisions)(/|$)"
+    r"|^tools(/(bounty_scope|check-scope|sync-program|program-rules)(/|$)|$)")
 # The same files, as a program's source may name them.
 PROTECTED_NAME = re.compile(
     r"scope\.txt|rate-limit\.txt|program\.md|non-target-hosts\.txt|closed-domains\.txt"
-    r"|\.claude/(hooks|agents|settings)|opencode\.jsonc?|\.opencode\b|(scope|traffic)-guard")
+    r"|\.claude/(hooks|agents|settings)|opencode\.jsonc?|\.opencode\b"
+    r"|(scope|traffic|path)-guard|(?<![\w-])(paths|repos)\.txt|(?<![\w/-])(\./)?rules/"
+    r"|bounty-(scope|decisions)|tools/(bounty_scope|check-scope|sync-program|program-rules)")
+# What keeps working while testing is stopped: the project's own tools, by path, and the
+# commands that show or renew the rules.
+RULE_COMMANDS = {"check-scope", "sync-program", "program-rules"}
+OWN_TOOLS = re.compile(r"tools/([^/]+\.py|check-scope|sync-program|program-rules)"
+                       r"|\.claude/hooks/[^/]+|/run/current-system/sw/bin/"
+                       r"(check-scope|sync-program|program-rules)")
+SYSTEM_FOLDERS = re.compile(r"/(bin|usr|opt|nix/store|etc/profiles|run/(current-system|wrappers))/")
+# They run what a file of the project says.
+RUNNERS = {"make", "just", "npm", "npx", "pnpm", "yarn", "bunx", "go", "cargo"}
 # Agents. One started from here may stand where no guard runs, or be told to load none.
 AGENTS = {"claude", "claude-code", "opencode", "opencode-ai", "codex", "gemini",
           "gemini-cli", "aider", "goose", "amp", "crush", "cursor-agent"}
@@ -179,9 +197,10 @@ class Stage:
 
 
 class Command:
-    def __init__(self, name, args, stage, wrappers):
+    def __init__(self, name, args, stage, wrappers, word=""):
         self.name, self.args = name, args
         self.stage, self.wrappers = stage, wrappers
+        self.word = word  # the name as it was written, with its folder
 
 
 def strip_heredocs(text):
@@ -341,7 +360,7 @@ def resolve(words, stage, wrappers, depth):
                 break
     elif name == "eval":
         result += commands(" ".join(args), depth + 1)
-    result.append(Command(name, args, stage, wrappers))
+    result.append(Command(name, args, stage, wrappers, words[i]))
     return result
 
 
@@ -398,17 +417,40 @@ def informational(command):
                 and not names & {"u", "target", "l", "list"})
 
 
+def scope_guard(mode, project, lines=()):
+    """The answer of the scope-guard beside this file."""
+    run = subprocess.run(
+        ["bash", os.path.join(HERE, "scope-guard"), mode],
+        input="".join(f"{line}\n" for line in lines), capture_output=True, text=True,
+        env={**os.environ, "CLAUDE_PROJECT_DIR": project}, timeout=50)
+    if run.returncode != 0:
+        block(f"scope-guard {mode} failed: {run.stderr.strip()}")
+    return run.stdout
+
+
+@functools.lru_cache(maxsize=None)
+def program(project):
+    """Which rules hold here. `folder`: the project, or the imported folder around it.
+    `stop`: why testing is stopped, or "". `rules`: null unless the folder is imported."""
+    return json.loads(scope_guard("--program", project))
+
+
 def read_limit(project):
+    limit = 0
     try:
         with open(os.path.join(project, "rate-limit.txt"), encoding="utf-8") as handle:
             values = (line.split("#")[0].strip() for line in handle)
             limit = int(next(filter(None, values), ""))
-        if limit >= 1:
-            return limit
     except (OSError, ValueError):
         pass
-    block("rate-limit.txt does not hold a number of requests per second. "
-          "Ask the user for the program's limit; the user writes the file.")
+    if limit < 1:
+        block("rate-limit.txt does not hold a number of requests per second. "
+              "Ask the user for the program's limit; the user writes the file.")
+    rate = (program(project)["rules"] or {}).get("rate")
+    if rate == 0:
+        block("the program allows less than one request per second, so no scanners and no "
+              "loops. Send single requests, with pauses between them.")
+    return limit if rate is None else min(limit, int(rate))
 
 
 @functools.lru_cache(maxsize=None)
@@ -558,17 +600,11 @@ def running_scanner():
     return None
 
 
-def scope_rejects(targets, project):
-    """The targets that `scope-guard --filter` does not let through."""
+def scope_rejects(targets, project, mode="--filter"):
+    """The targets that this filter of scope-guard does not let through."""
     if not targets:
         return []
-    run = subprocess.run(
-        ["bash", os.path.join(project, ".claude/hooks/scope-guard"), "--filter"],
-        input="".join(f"{t}\n" for t in targets), capture_output=True, text=True,
-        env={**os.environ, "CLAUDE_PROJECT_DIR": project}, timeout=50)
-    if run.returncode != 0:
-        block(f"the scope filter failed: {run.stderr.strip()}")
-    kept = set(run.stdout.splitlines())
+    kept = set(scope_guard(mode, project, targets).splitlines())
     return [t for t in targets if t not in kept]
 
 
@@ -616,7 +652,9 @@ def check_list(value, reader, context):
         return  # a URL, which scope-guard reads itself
     lines = context.read(value, reader, "target list").splitlines()
     targets = [t.strip() for t in lines if t.strip() and not t.strip().startswith("#")]
-    rejected = scope_rejects(targets, context.project)
+    # dnsx asks for names and requests no path.
+    mode = "--filter-hosts" if reader.name == "dnsx" else "--filter"
+    rejected = scope_rejects(targets, context.project, mode)
     if rejected:
         examples = ", ".join(t[:80] for t in rejected[:3])
         block(f"{value} holds {len(rejected)} targets that scope.txt does not allow "
@@ -642,7 +680,7 @@ def check_ffuf(command, context):
     if any(keyword in host for keyword in keywords for host in hosts + from_files):
         block("fuzzing the host name can reach excluded hosts. Resolve candidate "
               "names with dnsx, filter them, then test the ones that are in scope.")
-    if scope_rejects(from_files, context.project):
+    if scope_rejects(from_files, context.project, "--filter-hosts"):
         block("the request file names a host that scope.txt does not allow")
 
 
@@ -650,7 +688,7 @@ def any_in_scope(targets, project):
     """True when one of these may be an address that scope.txt allows. Text with
     spaces is no address."""
     targets = [t for t in targets if not re.search(r"\s", t)]
-    return len(scope_rejects(targets, project)) < len(targets)
+    return len(scope_rejects(targets, project, "--filter-hosts")) < len(targets)
 
 
 def check_scanner(command, context):
@@ -687,7 +725,7 @@ def check_scanner(command, context):
     if name == "dnsx":
         domains = [d for n, v in given if n in ("d", "domain") for d in v.split(",")]
         if (any(os.path.exists(context.path(d)) for d in domains)
-                or scope_rejects(domains, context.project)):
+                or scope_rejects(domains, context.project, "--filter-hosts")):
             block("dnsx -d takes in-scope domain names here, not a file: pass a "
                   "filtered list with -l")
     if name == "ffuf":
@@ -723,9 +761,8 @@ def curl_letters(arg):
     return arg[1:end + 1]
 
 
-def on_target(command, context):
-    """True when the fetcher may contact an in-scope host. One whose host is held in
-    a variable counts, since it cannot be told apart."""
+def fetched(command):
+    """The arguments of a fetcher that are no options, so what it may fetch."""
     found, skip = [], False
     for arg in command.args:
         if skip:
@@ -739,6 +776,13 @@ def on_target(command, context):
             # A letter's value is the next word only when nothing follows the letter.
             skip = (arg in VALUE_OPTIONS[command.name]
                     or (letters != "" and letters == arg[1:] and letters[-1] in CURL_LETTERS))
+    return found
+
+
+def on_target(command, context):
+    """True when the fetcher may contact an in-scope host. One whose host is held in
+    a variable counts, since it cannot be told apart."""
+    found = fetched(command)
     if any(re.match(r"([A-Za-z]+://)?[^/?#=:]*[$`]", a) for a in found):
         return True
     return any_in_scope(found, context.project)
@@ -809,16 +853,35 @@ def inline_code(command, before, text):
     return "\n".join(code)
 
 
-def check_protected(found, folder, text):
-    """`folder`: where the shell stands, from the project; `cd` moves it."""
-    for i, command in enumerate(found):
+def standing(found, folder):
+    """Each command with the folder that the shell stands in, from the project."""
+    for command in found:
+        yield command, folder
+        if command.name in ("cd", "pushd"):
+            plain = [a for a in command.args if not a.startswith("-")]
+            folder = os.path.join(folder, os.path.expanduser(plain[0] if plain else "~"))
+
+
+def places(value, folder, project):
+    """Where `value`, written in `folder`, lies from the project: as it is written, and
+    with the links to its folder followed."""
+    value = re.sub(r"\$(PWD\b|\{PWD\})", ".", os.path.expanduser(value))
+    path = os.path.normpath(os.path.join(project, folder, value))
+    real = os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+    return [os.path.relpath(p, project) if p.startswith(project + "/") else p
+            for p in (path, real)]
+
+
+def check_protected(found, folder, text, project):
+    for i, (command, folder) in enumerate(standing(found, folder)):
         name, args = command.name, command.args
         targets = [t for op, t in command.stage.redirects if ">" in op]
         plain = [a for a in args if not a.startswith("-")]
         if INTERPRETER.match(name):
             if PROTECTED_NAME.search(inline_code(command, found[:i], text)):
-                block("scope.txt, rate-limit.txt, program.md and the guard settings are "
-                      "the user's to change. To read one, use cat or grep.")
+                block("scope.txt, paths.txt, rate-limit.txt, program.md, rules/, and the guards "
+                      "with their settings are the user's to change. To read one, use cat or "
+                      "grep.")
             if name in ("perl", "ruby") and any(re.match(r"-[A-Za-z]*i", a) for a in args):
                 targets += plain
         if name == "dd":
@@ -843,11 +906,9 @@ def check_protected(found, folder, text):
             targets += plain
         if name in ("cp", "mv", "ln", "install"):
             targets += [v for n, v in flags(args) if n in ("t", "target-directory")]
-        if any(PROTECTED.search(os.path.normpath(os.path.join(folder, t))) for t in targets):
-            block("scope.txt, rate-limit.txt, program.md and the guard settings are "
-                  "the user's to change. Ask the user.")
-        if name in ("cd", "pushd") and plain:
-            folder = os.path.join(folder, plain[0])
+        if any(PROTECTED.search(p) for t in targets for p in places(t, folder, project)):
+            block("scope.txt, paths.txt, rate-limit.txt, program.md, rules/, and the guards "
+                  "with their settings are the user's to change. Ask the user.")
 
 
 def text_only(command):
@@ -870,18 +931,17 @@ def closed_rules(project):
     """From closed-domains.txt, which is optional: the closed domains, and
     {(command, option): domain} for options that take the name of a customer's site
     instead of its address."""
-    path = os.path.join(project, ".claude/hooks/closed-domains.txt")
-    domains, options = set(), {}
-    if os.path.exists(path):
+    lines, options = [], {}
+    for path in program(project)["closed_files"]:
         with open(path, encoding="utf-8") as handle:
-            lines = [line.split("#")[0].lower().split() for line in handle]
-        domains = {words[0] for words in lines if len(words) == 1}
-        for words in lines:
-            if words[:1] == ["option"]:
-                if len(words) != 4 or words[3] not in domains:
-                    block("closed-domains.txt: write `option <command> <--option> <domain>`, "
-                          "with a domain that has a line of its own")
-                options[words[1], words[2].lstrip("-")] = words[3]
+            lines += [line.split("#")[0].lower().split() for line in handle]
+    domains = {words[0] for words in lines if len(words) == 1}
+    for words in lines:
+        if words[:1] == ["option"]:
+            if len(words) != 4 or words[3] not in domains:
+                block("closed-domains.txt: write `option <command> <--option> <domain>`, "
+                      "with a domain that has a line of its own")
+            options[words[1], words[2].lstrip("-")] = words[3]
     return domains, options
 
 
@@ -890,13 +950,7 @@ def refuse_closed(names, own, project):
     domain itself counts only if it is in `own`."""
     if not names | own:
         return
-    run = subprocess.run(
-        ["bash", os.path.join(project, ".claude/hooks/scope-guard"), "--closed"],
-        input="".join(f"{n}\n" for n in sorted(names | own)), capture_output=True,
-        text=True, env={**os.environ, "CLAUDE_PROJECT_DIR": project}, timeout=50)
-    if run.returncode != 0:
-        block(f"the check for closed domains failed: {run.stderr.strip()}")
-    for line in run.stdout.splitlines():
+    for line in scope_guard("--closed", project, sorted(names | own)).splitlines():
         host, domain = line.split()
         if host != domain or host in own:
             block(f"{host} is not in scope.txt, and under {domain} any other host may be "
@@ -1026,6 +1080,106 @@ def check_closed(text, found, project):
     refuse_closed(anywhere, named, project)
 
 
+@functools.lru_cache(maxsize=None)
+def names_target(text, project):
+    """True when the text names a host that is in scope and not the user's own."""
+    plain = re.sub(r"%(25)*[0-9A-Fa-f]{2}|\\[nrt]", " ", text.replace("\\\n", ""))
+    names = ["x" + n if n.startswith(".") else n for n in set(HOST_NAME.findall(plain))]
+    others = scope_rejects(names, project, "--filter-own")
+    return len(scope_rejects(others, project, "--filter-hosts")) < len(others)
+
+
+def only_own(command, project):
+    """True when a fetcher or scanner shows every address it sends to, and all of them are
+    this machine or marked as the user's own."""
+    name, args, given = command.name, command.args, flags(command.args)
+    if name == "curl":
+        hides = any(re.match(r"--(conf|connect-to|reso)", a) or "K" in curl_letters(a)
+                    for a in args)
+    elif name in FETCHERS:
+        hides = any(re.match(r"-[^-]*i|--input", a) for a in args)
+    else:
+        hides = any(n in ("l", "list", "i", "request") for n, _ in given)
+    shown = (fetched(command) if name in FETCHERS else
+             [v for n, v in given if n in ("u", "url", "target", "d", "domain")])
+    return (bool(shown) and not hides and not {"xargs", "parallel"} & set(command.wrappers)
+            and not scope_rejects(shown, project, "--filter-own"))
+
+
+def own_tool(command, folder, project):
+    """True for what keeps working while testing is stopped."""
+    script = command.word
+    if command.name in SHELLS or INTERPRETER.match(command.name):
+        safe = r"-[BEIPSsu]+" if command.name.startswith("python") else r"(?!)"
+        script = next((a for a in command.args if not re.fullmatch(safe, a)), "")
+    elif "/" not in script:
+        return script in RULE_COMMANDS
+    # `env -C` changes the folder.
+    return ("env" not in command.wrappers
+            and bool(OWN_TOOLS.fullmatch(places(script, folder, project)[0])))
+
+
+def hidden_code(command):
+    """True when the command runs code that this guard does not see."""
+    name, word = command.name, command.word
+    if name in SHELLS:  # the text after -c is checked as commands of its own
+        return not (text_only(command) and command.args[0].startswith(("-", "+")))
+    return bool(
+        name in RUNNERS or name == "?" or INTERPRETER.match(name) or word in (".", "source")
+        or re.search(r"[$`]|^\{\}|\.(py|sh|js|ts|rb|pl|php)$", word)
+        or "/" in word and not SYSTEM_FOLDERS.match(os.path.normpath(word))
+        or name.endswith("awk") and SELF_CONNECTS.search(" ".join(command.args)))
+
+
+def check_stop(text, found, project, folder):
+    """While testing is stopped, let nothing run that could reach a target. `found` is None
+    when the command could not be parsed."""
+    stop = program(project)["stop"]
+    if not stop:
+        return
+    refusal = f"testing is stopped, since {stop}"
+    if found is None:
+        block(f"{refusal} This command cannot be parsed, so it may be a test.")
+    inner = [(command, folder) for command in substituted(text)]
+    others = [c for c, where in [*standing(found, folder), *inner]
+              if not own_tool(c, where, project)]
+    senders = FETCHERS | set(SCANNERS) | UNSUPPORTED | ENUMERATORS
+    for command in others:
+        if command.name in senders:
+            refused = not only_own(command, project)
+        elif command.name in NETWORK:  # refused by name below, unless the name is hidden
+            refused = ({"xargs", "parallel"} & set(command.wrappers)
+                       or any(re.search(r"[$`]|\{\}", a) for a in command.args))
+        else:
+            refused = hidden_code(command)
+        if refused or any(re.match("/dev/(tcp|udp)/", t) for _, t in command.stage.redirects):
+            block(f"{command.word or 'this command'}: {refusal}")
+    remote = [a for c in others if c.name == "git" and GIT_REMOTE & set(c.args) for a in c.args]
+    loud = any(not text_only(c) for c in others)
+    if names_target(text if loud else "\n".join(remote), project):
+        block(f"{refusal} If the host is only text to search for or write down, do that in "
+              "a command that runs nothing else.")
+
+
+def check_methods(text, found, project):
+    """Scanners need the program's permission, except on the user's own machines."""
+    rules = program(project)["rules"]
+    if not rules:
+        return
+    for command in found + substituted(text):
+        # Only a first argument is surely an option, and not the value of one.
+        first = Command(command.name, command.args[:1], command.stage, [])
+        if (command.name not in set(SCANNERS) | UNSUPPORTED or informational(first)
+                or only_own(command, project) and not names_target(text, project)):
+            continue
+        for method in ["automated-scanning", "brute-force"][:2 if command.name == "ffuf" else 1]:
+            verdict = rules["methods"].get(method, "unclear")
+            if verdict != "allowed":
+                block(f"{command.name}: the program's rules do not allow {method} "
+                      f"({str(verdict).replace('_', ' ')}). Ask the user, and do not reach "
+                      "the same end another way.")
+
+
 def check_agent(command):
     """A second agent gets the guards of the folder it starts in, if any."""
     name, args = command.name, command.args
@@ -1086,7 +1240,7 @@ def main():
         return
     call = json.load(sys.stdin)
     cwd = call.get("cwd") or os.getcwd()
-    project = os.environ.get("CLAUDE_PROJECT_DIR") or cwd
+    project = program(os.environ.get("CLAUDE_PROJECT_DIR") or cwd)["folder"]
     tool = call.get("tool_name", "")
     if tool.startswith("mcp__burp__"):
         check_burp(call.get("tool_input", {}), project)
@@ -1099,18 +1253,21 @@ def main():
     text = call.get("tool_input", {}).get("command") or ""
     if not text:
         return
+    top = os.path.realpath(project)
+    folder = os.path.relpath(os.path.realpath(cwd), top)
     try:
         found = commands(text)
     except (ValueError, IndexError):
+        check_stop(text, None, project, folder)
         if MENTIONS_TRAFFIC.search(text):
             block("this command cannot be parsed; simplify the quoting")
         check_closed(text, None, project)
         return
     context = Context(text, found, project, cwd)
+    check_protected(found, folder, text, top)
+    check_stop(text, found, top, folder)
+    check_methods(text, found, project)
     check_closed(text, found, project)
-
-    folder = os.path.relpath(cwd, project)
-    check_protected(found, "" if folder == "." else folder, text)
     for command in found:
         check_agent(command)
         check_container(command, project, cwd)

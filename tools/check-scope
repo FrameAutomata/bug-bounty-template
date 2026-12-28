@@ -1,0 +1,12 @@
+#!/usr/bin/env -S python3 -I
+"""May this target be tested for this bug type with this method? See bounty_scope/check.py."""
+
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.append(str(Path(__file__).resolve().parent))
+
+from bounty_scope.check import main  # noqa: E402
+
+sys.exit(main(sys.argv[1:]))

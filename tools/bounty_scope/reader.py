@@ -1,0 +1,171 @@
+"""Asks a model what the program's text says, and checks every word of the answer.
+
+The model has no tools and sees only the text. What it says is as untrusted as the text:
+validate() keeps a row only if its quote stands in the source, and the form has no field
+that could allow a host, a path or a repo.
+"""
+
+import json
+import os
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+
+from bounty_scope import assets
+from bounty_scope.rules import counts
+from bounty_scope.text import bare, clean, normalise
+
+HERE = Path(__file__).resolve().parent
+SCHEMA = json.loads((HERE / "reader-schema.json").read_text(encoding="utf-8"))
+MOST_ROWS, LONGEST = 2000, 5000
+# A shorter quote could stand anywhere. A whole line may be as short as it likes.
+SHORTEST = 12
+# How a row that could not be checked is named in `dropped`.
+DROPPED = {"methods": "method:{id}", "bug_types": "type:{id}", "limits": "limit:rate",
+           "denied_hosts": "denied-host", "denied_paths": "denied-path",
+           "headers": "header", "links": "link"}
+
+
+class BadForm(Exception):
+    """The reader gave nothing usable, so the text counts as unread. The message is ours."""
+
+
+def default_command(claude="claude"):
+    """The real reader. The caller may put a sandbox in front of it."""
+    return [claude, "-p", "--safe-mode", "--tools", "", "--strict-mcp-config",
+            "--disallowedTools", "mcp__*", "--disable-slash-commands",
+            "--no-session-persistence", "--permission-prompts", "none",
+            "--model", "claude-opus-5-6", "--max-turns", "4", "--max-budget-usd", "2",
+            "--system-prompt-file", str(HERE / "reader-prompt.md"),
+            "--output-format", "json", "--json-schema", json.dumps(SCHEMA)]
+
+
+def call(sources, command, seconds=600):
+    """Runs the reader on the sources and returns its form, not yet checked."""
+    # Escaped, so that half a surrogate pair in the text cannot stop the encoder.
+    text = json.dumps({"sources": [{"id": s["id"], "lines": s["lines"]} for s in sources]})
+    keep = {name: os.environ[name] for name in ("HOME", "PATH") if name in os.environ}
+    try:
+        with tempfile.TemporaryDirectory() as empty:
+            done = subprocess.run(command, input=text.encode(), capture_output=True, cwd=empty,
+                                  env=keep, timeout=seconds, check=True)
+        out = json.loads(done.stdout)
+    except subprocess.TimeoutExpired:
+        raise BadForm(f"the reader took longer than {seconds} seconds") from None
+    except subprocess.CalledProcessError as error:
+        raise BadForm(f"the reader stopped with exit code {error.returncode}") from None
+    except (OSError, ValueError, RecursionError) as error:
+        raise BadForm(f"the reader did not run or gave no JSON ({type(error).__name__})") from None
+    if isinstance(out, dict) and {"is_error", "structured_output"} & set(out):
+        if out.get("is_error") is not False:
+            raise BadForm("the reader reported an error")
+        out = out.get("structured_output")
+    if not isinstance(out, dict):
+        raise BadForm("the reader gave no form")
+    return out
+
+
+def check(value, schema, where="the form"):
+    """The part of JSON Schema that reader-schema.json uses. Anything else in it is an error."""
+    if unknown := set(schema) - {"type", "enum", "required", "properties", "items",
+                                 "additionalProperties"}:
+        raise BadForm(f"the schema uses {sorted(unknown)}, which is not checked here")
+    kinds = schema.get("type", [])
+    fits = {"object": isinstance(value, dict), "array": isinstance(value, list),
+            "string": isinstance(value, str), "null": value is None,
+            "number": type(value) in (int, float) and abs(value) < 1e15}
+    if kinds and not any(fits[kind] for kind in ([kinds] if isinstance(kinds, str) else kinds)):
+        raise BadForm(f"{where} has the wrong type")
+    if "enum" in schema and value not in schema["enum"]:
+        raise BadForm(f"{where} holds a value that is not on its list")
+    if isinstance(value, str) and len(value) > LONGEST:
+        raise BadForm(f"{where} is too long")
+    if isinstance(value, list):
+        if len(value) > MOST_ROWS:
+            raise BadForm(f"{where} has too many rows")
+        for item in value:
+            check(item, schema["items"], where)
+    if isinstance(value, dict):
+        if set(value) - set(schema["properties"]) or set(schema["required"]) - set(value):
+            raise BadForm(f"{where} has other fields than the schema")
+        for key, item in value.items():
+            check(item, schema["properties"][key], key)
+
+
+def matching(quote, lines):
+    """The numbers of the lines that hold a quote, the first of each wording. The lines are
+    normalised, so markdown, letter case and typographic quotes do not matter."""
+    quote, numbers = normalise(quote), {}
+    for n, line in enumerate(lines, 1):
+        if quote and (quote == line or len(quote) >= SHORTEST and quote in line):
+            numbers.setdefault(line, n)
+    return list(numbers.values())
+
+
+def stands(word, line):
+    """Whether `word` stands on the line as it is, and not as a part of a longer one."""
+    return re.search(rf"(?<![\w-]){re.escape(word)}(?![\w-])", bare(line), re.I)
+
+
+def hosts(text):
+    return {host for _, host, _ in assets.mentions(assets.plain(bare(text)))[0]}
+
+
+# What to keep of a row, given the line it quotes, or None when the line does not say it.
+
+def denied_host(row, line):
+    named = hosts(row["host"])
+    return {"host": min(named)} if len(named) == 1 and named <= hosts(line) else None
+
+
+def denied_path(row, line):
+    path, host = row["path"], hosts(row["host"] or "") & hosts(line)
+    if not re.fullmatch(r"/.*\w.*", path) or not re.search(
+            re.escape(path) + r"(?![\w-])", bare(line)):
+        return None
+    # A host that the line does not name is not believed: then the path counts everywhere.
+    return {"path": path, "host": min(host) if len(host) == 1 else None}
+
+
+def limit(row, line):
+    if row["value"] not in counts(normalise(line)):
+        return None
+    return {key: row[key] for key in ("what", "value", "per")}
+
+
+def header(row, line):
+    name = row["name"].strip().removesuffix(":")
+    good = re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{1,63}", name) and stands(name, line)
+    return {"name": good[0]} if good else None
+
+
+KEEP = {"denied_hosts": denied_host, "denied_paths": denied_path, "limits": limit,
+        "headers": header, "links": lambda row, line: {"holds": row["holds"]}}
+
+
+def validate(raw, sources):
+    """The form with a line number for every quote, and in `dropped` what did not check out."""
+    check(raw, SCHEMA)
+    texts = {s["id"]: s["lines"] for s in sources}
+    compared = {id_: [normalise(line) for line in lines] for id_, lines in texts.items()}
+    form = {name: [] for name in SCHEMA["properties"]} | {"dropped": []}
+
+    def judged(row, _):
+        at = matching(row["unless_quote"] or "", compared[row["source"]])
+        return {"id": row["id"], "verdict": row["verdict"],
+                "unless": clean(texts[row["source"]][at[0] - 1]) if at else None}
+
+    for name, rows in raw.items():
+        for row in rows:
+            lines = texts.get(row["source"], [])
+            if name == "links":
+                numbers = [n for n, line in enumerate(lines, 1) if stands(row["url"], line)][:1]
+            else:
+                numbers = matching(row["quote"], compared.get(row["source"], []))
+            kept = [{**item, "source": row["source"], "line": n} for n in numbers
+                    if (item := KEEP.get(name, judged)(row, lines[n - 1]))]
+            form[name] += kept
+            if not kept:
+                form["dropped"].append(DROPPED[name].format(**row))
+    return form
