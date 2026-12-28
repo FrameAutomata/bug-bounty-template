@@ -4,6 +4,36 @@
 #   bash .claude/hooks/test-guards.sh
 set -uo pipefail
 
+# Without arguments the checks are shared out over processes: `test-guards.sh 0 8` runs
+# every eighth one. All of them build the same fixtures, so all have to count the same.
+if (($# == 0)); then
+  cores=$(nproc 2>/dev/null || echo 4)
+  parts=$((cores < 8 ? cores : 8))
+  out="$(mktemp -d)"
+  trap 'rm -rf "$out"' EXIT
+  for ((part = 0; part < parts; part++)); do
+    bash "${BASH_SOURCE[0]}" "$part" "$parts" >"$out/$part" 2>&1 &
+  done
+  wait
+  awk '/^part / {n++; total[$2]; shared[$3]; ran += $4; checks = $2; want = $3; next}
+    !seen[$0]++ {print; failed += /^FAIL/}
+    END {
+      if (n != '"$parts"' || length(total) != 1 || length(shared) != 1 || ran != want) {
+        print "FAIL the parts do not add up: " n " of '"$parts"' finished, " ran " of " want " ran"
+        failed++
+      }
+      printf "%d checks, %d failed\n", checks, failed
+      exit failed > 0
+    }' "$out"/*
+  exit
+fi
+part=$1 parts=$2 shared=0 ran=0
+# Counts a check, and says whether this process is the one to run it.
+mine() {
+  total=$((total + 1)) shared=$((shared + 1))
+  ((shared % parts == part)) && ran=$((ran + 1))
+}
+
 hooks="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fixture="$(mktemp -d)"
 trap 'rm -rf "$fixture"' EXIT
@@ -23,7 +53,7 @@ failures=0 total=0
 # expect <allow|block> <agent or -> <command>
 expect() {
   local want=$1 agent=$2 command=$3 got=allow out guard
-  total=$((total + 1))
+  mine || return 0
   json=$(jq -n --arg c "$command" --arg a "$agent" --arg d "$fixture" \
     '{tool_name:"Bash",cwd:$d,tool_input:{command:$c}} + (if $a=="-" then {} else {agent_type:$a} end)')
   for guard in "bash $hooks/scope-guard" "python3 -I $hooks/traffic-guard"; do
@@ -43,7 +73,7 @@ expect() {
 guarded() {
   local want=$1 guard=$2 json=$3 got=allow run=bash
   [[ $guard == traffic-guard ]] && run="python3 -I"
-  total=$((total + 1))
+  mine || return 0
   # shellcheck disable=SC2086
   CLAUDE_PROJECT_DIR="$fixture" $run "$hooks/$guard" <<<"$json" >/dev/null 2>&1 || got=block
   if [[ $got != "$want" ]]; then
@@ -805,7 +835,7 @@ fi
 # call <allow|part of the reason> <tool call as JSON>: through both guards, as in a session
 call() {
   local want=$1 json=$2 out='' got=allow guard
-  total=$((total + 1))
+  mine || return 0
   for guard in "bash $hooks/scope-guard" "python3 -I $hooks/traffic-guard"; do
     # shellcheck disable=SC2086
     if ! out=$(CLAUDE_PROJECT_DIR="$fixture" $guard <<<"$json" 2>&1); then
@@ -1261,5 +1291,5 @@ for command in 'cat paths.txt repos.txt rules/rules.md tools/check-scope' 'sort 
   call allow "$(shell "$command")"
 done
 
-printf '%d checks, %d failed\n' "$total" "$failures"
+printf 'part %d %d %d\n' "$total" "$shared" "$ran"
 ((failures == 0))
