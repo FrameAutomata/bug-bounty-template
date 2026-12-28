@@ -39,8 +39,9 @@ import os
 import re
 import subprocess
 import sys
+from urllib.parse import unquote
 
-HERE = os.path.dirname(os.path.realpath(__file__))
+HERE =os.path.dirname(os.path.realpath(__file__))
 # Agents that only read and write files (see .claude/agents/).
 OFFLINE_AGENTS = {"mythos-auditor", "haiku-triage", "sonnet-reporter"}
 
@@ -83,7 +84,8 @@ OTHER_SCANNERS = {"amass", "dirb", "dirsearch", "gospider", "hakrawler", "hydra"
 BRUTE_FORCE = {"dirb", "dirsearch", "feroxbuster", "ffuf", "gobuster", "hydra", "medusa",
                "thc-hydra", "wfuzz"}
 FETCHERS = {"curl", "wget", "wget2", "aria2c", "http", "https", "xh"}
-# Fetcher options whose value is the next word, so it is not mistaken for a URL.
+# Fetcher options whose value is the next word, so it is not mistaken for a URL. Without
+# --alt-svc and --hsts: what is in their file can send the request elsewhere.
 CURL_LETTERS = "AbcCdDeEFHKmoPQrtTuUwxXyYz"
 VALUE_OPTIONS = {
     "curl": {"--" + o for o in (
@@ -94,7 +96,7 @@ VALUE_OPTIONS = {
         "dump-header", "upload-file", "cacert", "cert", "key", "resolve",
         "connect-to", "interface", "rate", "limit-rate", "noproxy", "ciphers", "tls13-ciphers",
         "oauth2-bearer", "stderr", "trace", "trace-ascii", "url-query", "aws-sigv4", "range",
-        "capath", "pinnedpubkey", "hsts", "alt-svc", "etag-save", "etag-compare")},
+        "capath", "pinnedpubkey", "etag-save", "etag-compare")},
     "wget": {"-O", "-o", "-P", "-U", "-T", "-t", "-w", "--header", "--user-agent",
              "--post-data", "--body-data", "--method"},
     "aria2c": {"-d", "-o", "-x", "-s", "-j", "--header"},
@@ -102,6 +104,17 @@ VALUE_OPTIONS = {
                                               "--auth-type", "-p", "--print"}),
 }
 VALUE_OPTIONS["wget2"] = VALUE_OPTIONS["wget"]
+# Fetcher options that write a file, and that name a folder to write in: words and letters.
+WRITES = {
+    "curl": ({"output", "dump-header", "cookie-jar", "stderr", "trace", "trace-ascii",
+              "etag-save", "hsts", "alt-svc", "libcurl"}, "oDc", {"output-dir"}, ""),
+    "wget": ({"output-document", "output-file", "append-output", "save-cookies", "hsts-file",
+              "rejected-log", "warc-file"}, "Ooa", {"directory-prefix"}, "P"),
+    "aria2c": ({"out", "log", "save-session", "save-cookies", "server-stat-of"}, "ol",
+               {"dir"}, "d"),
+    **dict.fromkeys(("http", "https", "xh"), ({"output"}, "o", set(), "")),
+}
+WRITES["wget2"] = WRITES["wget"]
 NETWORK = set(SCANNERS) | UNSUPPORTED | FETCHERS | {
     "subfinder", "gau", "interactsh-client", "nc", "ncat", "netcat", "telnet",
     "ssh", "scp", "sftp", "socat", "dig", "host", "nslookup", "ping", "whois"}
@@ -223,6 +236,15 @@ SYSTEM_FOLDERS = re.compile(r"/(bin|usr|opt|nix/store|etc/profiles|run/(current-
 RUNNERS = {"make", "just", "npm", "npx", "pnpm", "yarn", "bunx", "go", "cargo", "poetry",
            "pytest", "java", "expect", "ksh", "fish", "at", "batch", "crontab"}
 SCRIPT = re.compile(r"\.(py|sh|js|ts|rb|pl|php)$")
+# Variables, and options of git, that make another program start code. The usual pagers and
+# editors may stand in them.
+SETS_VARIABLES = {"env", "export", "declare", "typeset", "readonly", "local"}
+ASSIGNMENT = re.compile(r"[A-Za-z_]\w*\+?=")
+STARTERS = re.compile(
+    r"(BASH_ENV|ZDOTDIR|LD_PRELOAD|PROMPT_COMMAND|VISUAL|BROWSER|GIT_(SSH|PROXY)\w*|GIT_\w*DIFF"
+    r"|\w*(PAGER|EDITOR|ASKPASS)|alias\..*|diff\.external|.*\.(helper|textconv|command)"
+    r"|core\.(sshcommand|pager|editor|askpass|fsmonitor|hookspath|gitproxy))\+?="
+    r"(?!((cat|less|more|true|false|:|vi|vim|nvim|nano)( -\S+)*)?$)", re.I)
 # Their arguments are text, a package, or the name of something that already runs.
 NAMES_ONLY = {"gh", "glab", "nix", "pkill", "killall", "pgrep"}
 # Agents. One started from here may stand where no guard runs, or be told to load none.
@@ -928,6 +950,40 @@ def curl_letters(arg):
     return arg[1:end + 1]
 
 
+def written(command):
+    """The files that a fetcher writes: the ones it is told, also in the folder that it is
+    told to use, and there the last part of each address where that is the name."""
+    name, args = command.name, command.args
+    words, letters, folder_words, folder_letters = WRITES[name]
+    files, folders, by_address, elsewhere = [], [], name.startswith(("wget", "aria2c")), False
+    for i, arg in enumerate(args):
+        rest = args[i + 1:i + 2]
+        if len(arg) > 2 and arg.startswith("--"):
+            option, equals, value = arg[2:].partition("=")
+            rest = [value] if equals else rest
+            # The start of a name will do, where it is no other option.
+            meant = {w for w in words | folder_words if w == option
+                     or w.startswith(option) and f"--{option}" not in VALUE_OPTIONS[name]}
+            files += rest if meant & words else []
+            folders += rest if meant & folder_words else []
+            by_address |= name == "curl" and "remote-name-all".startswith(option)
+            elsewhere |= bool(meant & {"output-document", "out"})
+        elif arg.startswith("-"):
+            cluster = curl_letters(arg) if name == "curl" else arg[1:]
+            by_address |= name == "curl" and "O" in cluster
+            at = next((j for j, c in enumerate(cluster) if c in letters + folder_letters), None)
+            if at is not None:
+                (files if cluster[at] in letters else folders).extend(
+                    [arg[at + 2:]] if arg[at + 2:] else rest)
+                elsewhere |= cluster[at] == ("O" if name.startswith("wget") else "o")
+    named = []
+    if by_address and (name == "curl" or not elsewhere):
+        named = [unquote(re.split(r"[?#]", a)[0]).rpartition("/")[2] or "index.html"
+                 for a in args if "/" in a]
+    return files + [os.path.join(d, f) for d in folders for f in files] + [
+        os.path.join(d, f) for d in folders or [""] for f in named]
+
+
 def fetched(command):
     """The arguments of a fetcher that are no options, so what it may fetch."""
     found, skip = [], False
@@ -1193,10 +1249,7 @@ def check_protected(found, folder, text, project):
         elif name == "sort" or name not in TEXT_ONLY:
             targets += [v for n, v in flags(args)
                         if n in ("o", "O", "output", "output-document")]
-            if name == "curl":  # -so file, -ofile
-                targets += [a[len(curl_letters(a)) + 1:] or args[j + 1]
-                            for j, a in enumerate(args)
-                            if curl_letters(a).endswith("o") and args[j + 1:] + [a[2:]]]
+            targets += written(command) if name in WRITES else []
         if name in ("rm", "mv", "tee", "truncate", "chmod", "chown", "shred", "sponge",
                     "patch", "ed", "ex"):
             targets += plain
@@ -1459,6 +1512,20 @@ def starts_code(command, folder, project):
     return False
 
 
+def starter(stage):
+    """The first word that has a variable, or an option of git, start another program."""
+    words = list(stage.words)
+    if stage.redirects[-1:] == [("<", "(")] and words and words[-1].endswith("="):
+        words[-1] += "<("  # BASH_ENV=<(command) is set to that command's output
+    set_here = list(itertools.takewhile(lambda w: w in KEYWORDS or ASSIGNMENT.match(w), words))
+    names = {tool_name(w) for w in words[len(set_here):]}
+    if names & SETS_VARIABLES:
+        set_here = words
+    elif "git" in names:
+        set_here += [b for a, b in zip(words, words[1:]) if a in ("-c", "--config-env")]
+    return next((w for w in set_here if STARTERS.match(w)), "")
+
+
 def check_stop(text, found, project, folder):
     """While testing is stopped, let nothing run that could reach a target. `found` is None
     when the command could not be parsed."""
@@ -1469,6 +1536,9 @@ def check_stop(text, found, project, folder):
     if found is None:
         block(f"{refusal} This command cannot be parsed, so it may be a test.")
     inner = [(command, folder) for command in substituted(text)]
+    for stage in [*stages(strip_heredocs(text)), *(c.stage for c in found)]:
+        if word := starter(stage):
+            block(f"{word.partition('=')[0]} starts a program that no guard sees: {refusal}")
     others = []
     for command, where in [*standing(found, folder), *inner]:
         if own_tool(command, where, project):

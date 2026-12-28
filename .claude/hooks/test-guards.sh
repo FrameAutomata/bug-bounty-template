@@ -1167,6 +1167,12 @@ testing=(
   "$(shell 'openssl s_client -connect "$H:443"')" "$(shell 'w3m $(cat url)')" "$(shell 'lynx -dump `cat url`')"
   "$(shell 'psql -h "$H"')" "$(shell 'rsync -a x "$H:/"')" "$(shell 'curl -s http://localhost/ `cat url`')"
   "$(shell 'whatweb -i urls.txt')" "$(shell 'testssl --file urls.txt')" "$(shell 'sslscan --targets=urls.txt')"
+  "$(shell 'curl -s http://localhost/ --alt-svc cache.txt')" "$(shell 'curl -s http://localhost/ --hsts cache.txt')"
+  # a variable or an option that has another program start code
+  "$(shell 'BASH_ENV=x bash -c true')" "$(shell "BASH_ENV=<(echo 'curl -s \"\$url\"') bash -c true")"
+  "$(shell 'export BASH_ENV=x; bash -c true')" "$(shell 'env BASH_ENV=x bash -c true')" "$(shell 'LD_PRELOAD=./x.so ls')"
+  "$(shell "bash -c 'BASH_ENV=x bash -c true'")" "$(shell "GIT_SSH_COMMAND='sh x' git fetch")" "$(shell "PAGER='sh x' git log")"
+  "$(shell "git -c core.pager='sh x' log")" "$(shell "git -c alias.x='!sh x' x")"
 )
 printf '#!/bin/sh\n' >"$fixture/findings/go" && chmod +x "$fixture/findings/go"
 # harmless: what a stop leaves alone, among it the way out of it and the user's own machines
@@ -1195,6 +1201,9 @@ harmless=(
   "$(shell 'nix run nixpkgs#jq -- . x.json')" "$(shell 'tmux ls')" "$(shell 'tmux attach -t nuclei')" "$(shell 'docker ps')"
   "$(shell 'jq . <(cat x.json)')" "$(shell 'watch -n 5 ls findings')" "$(shell 'whatweb http://localhost:3000/')"
   "$(shell 'semgrep --config p/python src')"
+  "$(shell 'LANG=C bash -c "echo hi"')" "$(shell 'PAGER=cat git log')" "$(shell 'env | grep BASH_ENV')" "$(shell 'echo $BASH_ENV')"
+  "$(shell 'X=<(ls) cat x')" "$(shell 'PAGER= git log')" "$(shell 'git -c core.pager=cat log')" "$(shell 'git -c user.name=x commit -m "BASH_ENV=x is refused"')"
+  "$(shell 'curl -s http://localhost/ --stderr log.txt --etag-save tag.txt -D head.txt')"
 )
 # stops <part of the reason>: all of it, or with `short` a few calls of each kind
 stops() {
@@ -1554,6 +1563,26 @@ for command in 'rm recon/*.txt' 'F=notes.md; echo x >> "$F"' 'tar xf src.tar -C 
   'unzip -l x.zip' "awk '/x/' scope.txt" "yq .x .claude/settings.json" "echo x > recon/burp-1.json" "ls $records" \
   'echo x > $(pwd)/notes.md' 'find . -name scope.txt -exec cat {} +' "find recon -name '*.txt' -exec rm {} +" \
   'cp scope.txt /tmp/' 'cp scope.txt findings/' 'cp findings/a.md .' 'cp -r src/widget /tmp/w'; do
+  call allow "$(shell "$command")"
+done
+# ... by each option of a fetcher that names a file, a folder or neither
+own='http://localhost'
+for option in -o -D -c -sSD --output --dump-header --cookie-jar --stderr --trace --trace-ascii --trace-asc \
+  --etag-save --hsts --alt-svc --libcurl; do
+  call "are the user's to change" "$(shell "curl -s $own/x $option scope.txt")"
+  call "are the user's to change" "$(shell "curl -s $option ./program.md $own/x")"
+done
+for command in "curl -s $own/x -Dscope.txt" "curl -sO $own/scope.txt" "curl -s --remote-name '$own/scope.txt?a=1'" \
+  "curl -s --remote-name-all $own/a.md $own/scope%2etxt" "curl -s --output-dir .claude/hooks -o scope-guard $own/x" \
+  "curl -s --output-dir .claude/hooks -O $own/scope-guard" "wget -q --max-redirect=0 $own/scope.txt" \
+  "wget -q --max-redirect=0 -a scope.txt $own/x" "wget -q --max-redirect=0 --save-cookies=scope.txt $own/x" \
+  "wget -q --max-redirect=0 -P .claude/hooks $own/scope-guard" "wget -q --max-redirect=0 -P.claude/hooks $own/"; do
+  call "are the user's to change" "$(shell "$command")"
+done
+for command in "curl -s $own/x -D head.txt -c jar.txt --stderr -" "curl -sO $own/notes.md" "curl -s $own/x -d @program.md" \
+  "curl -s $own/x -H 'X-Note: scope.txt'" "curl -s '$own/x?file=scope.txt' -o out.txt" "curl -s $own/scope.txt" \
+  "curl -s $own/x --trace-ascii log.txt" "wget -q --max-redirect=0 -O out.html $own/scope.txt" \
+  "wget -q --max-redirect=0 -P recon $own/paths.txt" "wget -q --max-redirect=0 -P tools $own/notes.py"; do
   call allow "$(shell "$command")"
 done
 # ... and the editing tools ask the user first
