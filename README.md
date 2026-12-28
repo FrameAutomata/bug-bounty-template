@@ -121,10 +121,12 @@ their own. The guards refuse every host under one to every tool, unless `scope.t
 lists it, and refuse to list the hosts under one. A `read` line lets pages of one host
 be opened, and nothing more. The file is optional, and the template does not have it.
 
-`.claude/settings.json` lets passive recon and read-only proxy calls run without
-prompting, asks before scans, crawlers, fuzzers and Intruder, refuses ZAP's scans
-and spiders, and turns off bypass-permissions mode. `httpx` is not on either list:
-the two guards are what hold it.
+`.claude/settings.json` lets passive recon, read-only proxy calls, `check-scope` and
+`sync-program` run without prompting, asks before scans, crawlers, fuzzers and
+Intruder, refuses ZAP's scans and spiders, and turns off bypass-permissions mode.
+`sync-program` with any `--` option still asks: those are for the tests, and one of
+them names a program to run. `httpx` is not on either list: the two guards are what
+hold it.
 
 What they do not do:
 
