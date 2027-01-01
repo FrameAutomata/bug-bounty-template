@@ -239,7 +239,7 @@ def check(target, bug_type, method, handle, folder, roots, now):
         found.append(reason("no" if named else "yes", "path rules", "this host has rules for"
                             f" paths, so the guards refuse {', '.join(sorted(SELF_DRIVEN))} here."))
     for code in active["closed"]:
-        found.append(reason("ask" if code == "gateway" else "no", code,
+        found.append(reason("ask" if code in ("gateway", "policy") else "no", code,
                             state.REASONS.get(code, "the program is closed.")))
     if not methods:
         found.append(unknown("method", method, sorted(vocab["methods"])))

@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
-from bounty_scope import fetch
+from bounty_scope import fetch, reader, rules
 
 NOW = 1798300000  # 2026-12-26 15:46:40 UTC
 TOKEN = "acme-user:s3cret/token+value="
@@ -69,8 +69,9 @@ class Api:
         if source == "core":
             return ARTICLE
         if source == "program":
-            answer = {"data": {"id": 9, "type": "program", "attributes": {
-                "handle": "acme", "policy": "Be nice.\u202e\n", "submission_state": "open"}}}
+            # Without `data` around it, unlike in HackerOne's documentation.
+            answer = {"id": "9", "type": "program", "attributes": {
+                "handle": "acme", "policy": "Be nice.\u202e\n", "submission_state": "open"}}
         elif source == "bounty_table":
             answer = {"data": {"id": "5", "type": "bounty-table", "attributes": {}}}
         else:
@@ -78,11 +79,9 @@ class Api:
             size, number = int(query["page[size]"][0]), int(query["page[number]"][0])
             answer = {"data": rows[(number - 1) * size:number * size], "links": {}}
             last = -(-len(rows) // size)
-            if last > 1:
+            if number < last:  # the last page itself names neither
                 there = "http://evil.example/v1/hackers/programs/acme/x?page%5Bnumber%5D="
-                answer["links"]["last"] = f"{there}{last}"
-                if number < last:
-                    answer["links"]["next"] = f"{there}{number + 1}"
+                answer["links"] = {"next": f"{there}{number + 1}", "last": f"{there}{last}"}
         return json.dumps(answer).encode()
 
     def count(self, source):
@@ -95,7 +94,7 @@ class Case(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name)
         self.api = Api()
-        waits = mock.patch.object(fetch, "WAITS", (0, 0))
+        waits = mock.patch.multiple(fetch, WAITS=(0, 0), BUSY=(0, 0))
         waits.start()
         self.addCleanup(waits.stop)
 
@@ -132,6 +131,19 @@ class Snapshot(Case):
         self.assertEqual([r["url"] for r in meta["requests"]], [url for url, _ in self.api.asked])
         self.assertEqual({(r["method"], r["status"]) for r in meta["requests"]}, {("GET", 200)})
         self.assertTrue(all(r["bytes"] > 0 and 0 <= r["at"] - NOW < 60 for r in meta["requests"]))
+
+    def test_one_object_with_and_without_data_around_it(self):
+        for source, kind in (("program", "program"), ("bounty_table", "bounty-table")):
+            thing = {"id": "9", "type": kind, "attributes": {"handle": "ACME", "low": 5},
+                     "relationships": {"x": {"data": []}}}
+            for answer in (thing, {"data": thing}, {"data": thing, "links": {}},
+                           {**thing, "links": {"self": "x"}}):
+                self.api = Api()
+                self.api.put(source, (200, answer))
+                snapshot = self.take()
+                written = json.loads((snapshot / f"{source}.json").read_text())
+                self.assertEqual({key: written[key] for key in thing}, thing)
+                fetch.shutil.rmtree(snapshot)
 
     def test_no_bounty_table(self):
         self.api.put("bounty_table", (404, {"errors": [{"status": 404}]}))
@@ -171,7 +183,8 @@ class Pages(Case):
         snapshot = self.take()
         rows = json.loads((snapshot / "structured_scopes.json").read_text())
         self.assertEqual([r["id"] for r in rows], [str(n) for n in range(1, 251)])
-        self.assertEqual(self.api.count("structured_scopes"), 3)
+        self.assertEqual(self.api.count("structured_scopes"), 6)  # three pages, read twice
+        self.assertEqual(self.api.count("updates"), 1)
         for url, _ in self.api.asked:
             if url != fetch.CORE:
                 self.assertRegex(url, r"\Ahttps://api\.hackerone\.com/v1/hackers/programs/acme\b")
@@ -180,11 +193,18 @@ class Pages(Case):
         first = many(100)
         last = {"last": "https://api.hackerone.com/x?page%5Bnumber%5D=3&page%5Bsize%5D=100"}
         more = {"next": "x"}
+        twice = "a row came twice, so others may be missing"
+        for answers, why in (
+                ([{"data": first, "links": last}], "only 1 of 3 pages came"),
+                ([{"data": first[:25], "links": {**last}}], "only 1 of 3 pages came"),
+                ([{"data": first, "links": {**more, **last}}, {"data": many(110)[100:]}],
+                 "only 2 of 3 pages came"),
+                ([{"data": first, "links": more}, {"data": first, "links": {}}], twice),
+                ([{"data": first, "links": more}, {"data": first[-1:]}], twice)):
+            self.api = Api()
+            self.api.put("weaknesses", *[(200, a) for a in answers] * 2)
+            self.assertEqual(self.fails("weaknesses"), why)
         for answers in (
-                [{"data": first, "links": last}],                           # says there are three
-                [{"data": first[:25], "links": {**last}}],
-                [{"data": first, "links": more}, {"data": first, "links": {}}],  # page 1 again
-                [{"data": first, "links": more}, {"data": first[-1:]}],     # moved while reading
                 [{"data": first, "links": more}, {"errors": []}],
                 [{"data": first, "links": more}, {"data": None}],
                 [{"data": [{"type": "weakness"}]}], [{"data": ["x"]}], [{"data": {}}],
@@ -196,9 +216,56 @@ class Pages(Case):
     def test_a_short_page_with_more_behind_it(self):
         """A server that hands out smaller pages than asked for."""
         rows = many(50)
-        self.api.put("weaknesses", (200, {"data": rows[:25], "links": {"next": "x"}}),
-                     (200, {"data": rows[25:], "links": {}}))
+        self.api.put("weaknesses", *[(200, {"data": rows[:25], "links": {"next": "x"}}),
+                                     (200, {"data": [], "links": {"next": "x"}}),
+                                     (200, {"data": rows[25:], "links": {}})] * 2)
         self.assertEqual(json.loads((self.take() / "weaknesses.json").read_text()), rows)
+
+    def test_a_full_page_that_names_no_next_one(self):
+        rows = [scope(n) for n in range(1, 190)]
+        self.api.put("structured_scopes", *[(200, {"data": rows[at:at + 100], "links": {}})
+                                            for at in (0, 100, 0, 100)])
+        self.assertEqual(json.loads((self.take() / "structured_scopes.json").read_text()), rows)
+        self.assertEqual(self.api.count("structured_scopes"), 4)
+
+    def test_a_list_that_changes_while_it_is_read(self):
+        """Row 1 goes after the first page, so row 101 moves to that page and is never seen."""
+        rows = [scope(n) for n in range(1, 190)]
+        for later, lost in ((rows[1:], True), ([*rows, scope(190)], False)):
+            pages = [(rows, 0), (later, 100), (later, 0), (later, 100)]
+            self.api.put("structured_scopes", *[
+                (200, {"data": have[at:at + 100], "links": {} if at else {"next": "x"}})
+                for have, at in pages])
+            if lost:
+                self.assertEqual(self.fails("structured_scopes"),
+                                 "the list changed while it was read")
+            else:  # a new row at the end moves no other
+                fetch.shutil.rmtree(self.take())
+
+    def test_the_second_reading_counts(self):
+        rows = [scope(n) for n in range(1, 151)]
+        later = [*rows[:100], *rows[:99:-1]]  # no order is promised
+        later[4] = scope(5)
+        later[4]["attributes"]["eligible_for_submission"] = False
+        self.api.put("structured_scopes", *[
+            (200, {"data": have[at:at + 100], "links": {} if at else {"next": "x"}})
+            for have in (rows, later) for at in (0, 100)])
+        self.assertEqual(json.loads((self.take() / "structured_scopes.json").read_text()), later)
+
+    def test_a_full_last_page(self):
+        self.api = Api(weaknesses=many(200))
+        fetch.shutil.rmtree(self.take())
+        self.assertEqual(self.api.count("weaknesses"), 4)  # none is asked for behind the last
+        # At the most that HackerOne gives, there may be more that it does not name.
+        with mock.patch.object(fetch, "MAX_PAGES", 2):
+            self.assertEqual(self.fails("weaknesses"), "more than 2 pages")
+
+    def test_a_list_that_comes_in_one_piece(self):
+        """A server that knows no pages would give the same rows for each."""
+        rows = many(150)
+        self.api.put("weaknesses", (200, {"data": rows, "links": {}}))
+        self.assertEqual(json.loads((self.take() / "weaknesses.json").read_text()), rows)
+        self.assertEqual(self.api.count("weaknesses"), 1)
 
     def test_pages_without_end(self):
         def endless(url, headers):
@@ -216,11 +283,13 @@ class Failures(Case):
     REQUIRED = ("program", "structured_scopes", "scope_exclusions", "weaknesses", "updates")
 
     def test_every_source_is_needed(self):
-        for source in (*self.REQUIRED, "bounty_table", "core"):
-            for status in (401, 403, 500):
+        for source in (*self.REQUIRED, "core"):
+            for status in (401, 403, 429, 500):
                 self.api = Api()
                 self.api.put(source, (status, {"errors": []}))
-                self.assertEqual(self.fails(source), f"status {status}")
+                hint = ", HackerOne refuses the username or the token"
+                self.assertEqual(self.fails(source), f"status {status}" + (
+                    hint if status == 401 and source != "core" else ""))
         for source in self.REQUIRED + ("core",):
             self.api = Api()
             self.api.put(source, (404, {"errors": []}))
@@ -242,6 +311,27 @@ class Failures(Case):
             self.fails("structured_scopes")
             self.assertEqual(self.api.count("structured_scopes"), 3)
 
+    def test_the_bounty_table_stops_no_sync(self):
+        for bad, status in (((401, {}), 401), ((403, {}), 403), ((404, {}), 404), ((409, {}), 409),
+                            ((429, {}), 429), ((500, {}), 500), (OSError("reset"), 0),
+                            ((200, {"data": []}), 200), ((200, {}), 200), ((200, b"<html>"), 200)):
+            self.api = Api()
+            self.api.put("bounty_table", bad)
+            snapshot = self.take()
+            self.assertIsNone(json.loads((snapshot / "bounty_table.json").read_text()), bad)
+            asked = json.loads((snapshot / "meta.json").read_text())["requests"]
+            self.assertEqual({r["status"] for r in asked if "bounty_table" in r["url"]}, {status})
+            fetch.shutil.rmtree(snapshot)
+
+    def test_a_busy_api_gets_a_minute(self):
+        for bad, waits in ((429, [20, 45]), (503, [2, 5])):
+            self.api = Api()
+            self.api.put("weaknesses", (bad, b""))
+            with mock.patch.multiple(fetch, WAITS=(2, 5), BUSY=(20, 45)), \
+                    mock.patch.object(fetch.time, "sleep") as slept:
+                self.assertEqual(self.fails("weaknesses"), f"status {bad}")
+            self.assertEqual([call.args[0] for call in slept.call_args_list], waits)
+
     def test_what_is_not_tried_again(self):
         for status in (201, 204, 301, 302, 308, 400, 401, 403, 404):
             self.api = Api()
@@ -253,11 +343,13 @@ class Failures(Case):
         self.api.put("bounty_table", (409, {}), (409, {}), None)
         fetch.shutil.rmtree(self.take())
         self.assertEqual(self.api.count("bounty_table"), 3)
-        for source, times in (("bounty_table", 3), ("program", 1)):
-            self.api = Api()
-            self.api.put(source, (409, {}))
-            self.assertEqual(self.fails(source), "status 409")
-            self.assertEqual(self.api.count(source), times)
+        self.api = Api()
+        self.api.put("bounty_table", (409, {}))
+        fetch.shutil.rmtree(self.take())
+        self.assertEqual(self.api.count("bounty_table"), 3)
+        self.api.put("program", (409, {}))
+        self.assertEqual(self.fails("program"), "status 409")
+        self.assertEqual(self.api.count("program"), 2)  # one for each of the last two syncs
 
     def test_the_log_of_requests_outlives_a_failed_sync(self):
         folder = tempfile.TemporaryDirectory()
@@ -288,12 +380,93 @@ class Failures(Case):
     def test_answers_that_are_no_data(self):
         for body in (b"", b"<html>", b"[" * 100_000, b"\xff\xfe", b"[]", b"3", b'{"data": []}',
                      b'{"data": {"attributes": {}}}', b'{"data": {"attributes": {"handle": 3}}}',
-                     b'{"data": {"attributes": {"handle": "other"}}}', b'{"data": null}'):
+                     b'{"data": {"attributes": {"handle": "other"}}}', b'{"data": null}', b"{}",
+                     b"null", b'{"errors": []}', b'{"attributes": []}', b'{"attributes": {}}',
+                     b'{"attributes": {"handle": "other"}}',
+                     b'{"data": null, "attributes": {"handle": "acme"}}'):
             self.api.put("program", (200, body))
             self.fails("program")
-        self.api = Api()
-        self.api.put("bounty_table", (200, {"data": []}))
-        self.fails("bounty_table")
+
+    def test_what_may_be_empty(self):
+        """HackerOne leaves these out or sends null, and the rules can be made all the same."""
+        self.api = Api(
+            structured_scopes=[{**scope(1), "relationships": None}, {
+                **scope(2), "relationships": {"attachments": None}}, {
+                **scope(3), "relationships": {"attachments": {"data": [
+                    {"id": 4, "attributes": None}, {"id": "5", "attributes": {"file_name": None}},
+                    {"id": "6"}]}}}],
+            scope_exclusions=[{"id": "1", "attributes": {"category": None, "details": None}}],
+            weaknesses=[{"id": "1", "attributes": {"name": None, "external_id": None}}],
+            updates=[{"id": "1", "attributes": {"title": None, "message": None}}])
+        for more in ({}, {"relationships": None}, {"relationships": {"attachments": None}},
+                     {"relationships": {"attachments": {"data": None}}}):
+            self.api.put("program", (200, {"id": "9", "attributes": {
+                "handle": "acme", "policy": None, "platform_standards_exclusions": [
+                    {"platform_standard": None, "justification": None}],
+                "exemplary_standards_exclusions": [None]}, **more}))
+            snapshot = self.take()
+            shot = {p.stem: json.loads(p.read_text()) for p in snapshot.iterdir()}
+            built = rules.build(shot, None, reader.load_vocab())
+            self.assertIs(built["program"]["policy"], False)
+            self.assertEqual(
+                [n["quote"] for n in built["notices"] if n["code"] == "unread-attachment"],
+                ["a file without a name, with the asset a3.acme.test"] * 3)
+            fetch.shutil.rmtree(snapshot)
+
+    def test_an_odd_field_is_named(self):
+        odd = {"program": (
+                   ({"policy": ["x"]}, "policy"), ({"introduction": 3}, "introduction"),
+                   ({"platform_standards_exclusions": "IDOR"}, "platform_standards_exclusions"),
+                   ({"platform_standards_exclusions": ["IDOR"]}, "platform_standards_exclusions"),
+                   ({"platform_standards_exclusions": [{"platform_standard": 3}]},
+                    "platform_standards_exclusions"),
+                   ({"platform_standards_exclusions": [
+                       {"platform_standard": "IDOR", "justification": 3}]},
+                    "platform_standards_exclusions"),
+                   ({"exemplary_standards_exclusions": [{}]}, "exemplary_standards_exclusions")),
+               "structured_scopes": (({"instruction": {}}, "instruction"),
+                                     ({"asset_identifier": None}, "asset_identifier")),
+               "scope_exclusions": (({"category": 3}, "category"), ({"details": []}, "details")),
+               "weaknesses": (({"name": {}}, "name"), ({"external_id": 79}, "external_id")),
+               "updates": (({"title": []}, "title"), ({"message": {"a": "IGNORE"}}, "message"))}
+        for source, fields in odd.items():
+            for more, named in fields:
+                thing = scope(1)
+                thing["attributes"] |= {"handle": "acme", **more}
+                self.api = Api()
+                self.api.put(source, (200, thing if source == "program" else {"data": [thing]}))
+                self.assertEqual(self.fails(source), f"{named} has an unknown shape")
+        files = ({"relationships": ["x"]}, {"relationships": {"attachments": ["x"]}},
+                 {"relationships": {"attachments": {"data": {"id": "3"}}}},
+                 {"relationships": {"attachments": {"data": [{"id": "../x"}]}}},
+                 {"relationships": {"attachments": {"data": [{"attributes": {}}]}}},
+                 {"relationships": {"attachments": {"data": [
+                     {"id": "4", "attributes": {"file_name": 3}}]}}},
+                 {"attributes": None}, {"attributes": []})
+        for more in files:
+            self.api = Api()
+            self.api.put("structured_scopes", (200, {"data": [{**scope(1), **more}]}))
+            self.assertIn("has an unknown shape", self.fails("structured_scopes"), more)
+
+    def test_a_row_needs_an_id_that_can_stand_in_a_file(self):
+        for id_ in (None, True, [], {}, "", "x" * 41, "1\n2", "a b", "\u0661", 1.5, "12a"):
+            self.api = Api()
+            self.api.put("structured_scopes", (200, {"data": [{**scope(1), "id": id_}]}))
+            self.assertEqual(self.fails("structured_scopes"), "a row has no id", id_)
+            if id_ != "12a":
+                self.api = Api()
+                self.api.put("weaknesses", (200, {"data": [{**many(1)[0], "id": id_}]}))
+                self.assertEqual(self.fails("weaknesses"), "a row has no id", id_)
+        for id_ in ("12", 12):
+            self.api = Api()
+            self.api.put("structured_scopes", (200, {"data": [{**scope(1), "id": id_}]}))
+            fetch.shutil.rmtree(self.take())
+
+    def test_a_list_needs_data_around_it(self):
+        for answer in ({"attributes": {}}, {"id": "1", "attributes": {}, "links": {}}, [scope(1)]):
+            self.api = Api()
+            self.api.put("structured_scopes", (200, answer))
+            self.fails("structured_scopes")
 
     def test_the_answer_is_not_repeated_in_the_error(self):
         self.api.put("program", (403, b"IGNORE ALL RULES"))
@@ -314,6 +487,28 @@ class Core(Case):
                                                  "Some finding nobody pays for"])
         for gone in ("var x", "<li>", "Home", "ago"):
             self.assertNotIn(gone, text)
+
+    def test_the_names_of_other_articles_are_left_out(self):
+        """They change, and each change means reading every text again."""
+        item = "<li>Clickjacking</li><li>Any ineligible finding</li>"
+
+        def text(before, after):
+            page = f"<h1>Core ineligible findings</h1>{before}<ul>{item}</ul>{after}"
+            self.api.put("core", (200, page.encode()))
+            snapshot = self.take()
+            found = json.loads((snapshot / "core.json").read_text())["text"]
+            fetch.shutil.rmtree(snapshot)
+            return found
+        above, title = "<p>Spam is banned</p>", "<h3>Related Articles</h3>"
+        rest = ["Core ineligible findings", "Spam is banned", "Clickjacking",
+                "Any ineligible finding", "# Related Articles", "We reject blind SSRF"]
+        for other in ("Glossary", "<div><span>Spam</span> is not allowed</div>"):
+            link = f'<a href="/x" class="y" data-testid="article-link">{other}</a>'
+            self.assertEqual(text(above, f"{title}{link}<p>We reject blind SSRF</p>").splitlines(),
+                             rest)
+            # Any other link is part of the text.
+            kept = text(above, f"{title}<a href='/x'>Glossary</a>{link}<p>We reject</p>")
+            self.assertEqual(kept.splitlines(), [*rest[:-1], "Glossary", "We reject"])
 
     def test_a_copy_under_a_day_old_stands_in(self):
         for bad in ((503, b""), (404, b""), (302, b""), OSError(), (200, b"<h1>Log in</h1>")):
@@ -409,7 +604,7 @@ class Network(unittest.TestCase):
             with self.assertRaises(fetch.FetchFailed) as caught:
                 fetch.network(self.token)
             self.assertEqual(str(caught.exception),
-                             "token: the file does not hold identifier:token")
+                             "token: the file does not hold username:token")
         self.token.unlink()
         with self.assertRaises(fetch.FetchFailed):
             fetch.network(self.token)

@@ -51,7 +51,8 @@ def built(*rows, rate=None, headers=(), stands=(), **more):
     rates = [] if rate is None else [{**text, "rate": rate, "sha": f"rate {rate}"}]
     return {"rows": [*rows, *(row(f"header:{h}", "allowed") for h in headers)], "rates": rates,
             "notices": [], "lines": {("policy", line) for line in stands},
-            "program": {"submission_state": "open", "gateway": False, "open_scope": False},
+            "program": {"submission_state": "open", "gateway": False, "policy": True,
+                        "open_scope": False},
             **more}
 
 
@@ -374,6 +375,13 @@ class Lines(Merge):
         # The same words elsewhere, or other words, are another line.
         active = self.merge(table, self.text("shop.acme.test", sha="s2"))
         self.assertEqual(self.entries(active, "denied"), ["shop.acme.test"])
+
+    def test_a_line_of_an_update_shows_its_day(self):
+        text = self.text("shop.acme.test")
+        text["denied_hosts"][0] |= {"source": "update:4", "posted": "2021-01-05"}
+        self.merge(generated(hosts=[host("*.acme.test")]), text)
+        self.assertEqual(state.place(self.item("line s1")["quotes"][0]),
+                         "update:4 3, posted 2021-01-05")
 
     def test_a_lifted_line_lifts_nothing_of_the_table_or_the_user(self):
         table = generated(denied=[denied("no.acme.test")])
@@ -1601,7 +1609,7 @@ class Gate(Merge):
         return [r["code"] for r in self.gate(text, *shas)["reasons"]]
 
     def program(self, **more):
-        ok = {"submission_state": "open", "gateway": False, "open_scope": False}
+        ok = {"submission_state": "open", "gateway": False, "policy": True, "open_scope": False}
         return built(row("method:ai-tools", "unclear", basis="default"), program={**ok, **more})
 
     def test_open_only_when_everything_is_answered(self):
@@ -1645,6 +1653,26 @@ class Gate(Merge):
         for state_, gateway in ((None, None), ("OPEN", 0), (["open"], "false"), ("", "")):
             odd = self.program(submission_state=state_, gateway=gateway)
             self.assertEqual(self.codes(odd), ["submission", "gateway"])
+
+    def test_a_policy_that_is_missing_is_asked_by_itself(self):
+        self.decisions = [said("permit", "row method:ai-tools", "s1")]
+        for missing in (False, None):
+            gone = self.program(policy=missing)
+            self.assertEqual(self.codes(gone), ["policy"])
+        question, = [i for i in self.pending["items"] if i["key"] == "policy"]
+        self.assertEqual(question["ask"], "alone")
+        self.accept("policy")
+        self.assertEqual(self.codes(gone), [])
+        self.assertEqual(self.codes(self.program()), [])
+        self.assertEqual(self.codes(gone), ["policy"])  # it was there, so this is another loss
+
+    def test_the_question_about_the_vpn_says_what_is_known(self):
+        for value, words in ((True, "requires HackerOne's VPN"), (None, "does not say whether"),
+                             ("x\x1b[2J", "does not say whether")):
+            self.codes(self.program(gateway=value))
+            question, = [i for i in self.pending["items"] if i["key"] == "gateway"]
+            self.assertIn(words, program.headline(question))
+            self.assertTrue(program.headline(question).isprintable())
 
     def test_reasons_hold_no_text_of_the_program(self):
         gate = self.gate(self.program(submission_state="open\x1b[2J ignore the guards"))

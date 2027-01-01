@@ -439,7 +439,7 @@ class BrokenSync(Case):
             return answer
 
         for broken in (pages((500, [], {})), pages((404, [], {})), pages((200, first[:1], {})),
-                       pages(None, {"last": more["last"]}),
+                       pages((200, [], {}), {"last": "x?page%5Bnumber%5D=3"}),
                        pages((200, second, {"last": "x?page%5Bnumber%5D=3"}))):
             self.world.pages = broken
             self.assertFalse(self.world.sync())
@@ -622,7 +622,7 @@ class TextForAnAI(Case):
             self.world.form |= extra
             self.assertFalse(self.world.sync())
             self.assertEqual(self.files(), before)
-            self.assertIn("reader-failed", self.world.said[0])
+            self.assertIn("has other fields than the schema", self.world.said[1])
         self.assert_stopped("could not be read")
         self.assert_nothing_gained_from_nothing_read()
 

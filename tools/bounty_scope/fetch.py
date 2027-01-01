@@ -30,7 +30,14 @@ TIMEOUT = 30
 LONGEST = 20_000_000
 MAX_PAGES = 100
 WAITS = (2, 5)  # seconds before the second and the third try
+BUSY = (20, 45)  # the same after a 429: HackerOne counts its requests by the minute
+PAGE = 100  # rows
 DAY = 24 * 3600
+
+# The texts that the rules are made from. Each is a string, or null when there is none.
+TEXTS = {"program": ("policy", "introduction", "credential_instructions"),
+         "structured_scopes": ("instruction",), "scope_exclusions": ("category", "details"),
+         "weaknesses": ("name", "external_id"), "updates": ("title", "message")}
 
 
 class FetchFailed(Exception):
@@ -81,7 +88,7 @@ def network(token_file):
     except (OSError, ValueError):
         token = ""
     if not re.fullmatch(r"[!-9;-~]+:[!-~]+", token):
-        raise FetchFailed("token", "the file does not hold identifier:token")
+        raise FetchFailed("token", "the file does not hold username:token")
     basic = "Basic " + base64.b64encode(token.encode()).decode()
 
     def get(url, headers):
@@ -96,25 +103,29 @@ def network(token_file):
 # --- reading answers ------------------------------------------------------------------
 
 class Article(HTMLParser):
-    """The visible text of a page, a line for each block."""
+    """The visible text of a page, a line for each block. The names of the other articles that
+    it links to are left out: they change, and any change means reading the text again."""
     HIDDEN = {"script", "style", "noscript", "template", "svg", "head", "nav", "footer"}
     INLINE = {"a", "abbr", "b", "code", "em", "i", "mark", "s", "small", "span", "strong", "sub",
               "sup", "u"}
 
     def __init__(self):
         super().__init__()
-        self.hidden, self.text = 0, []
+        self.hidden, self.other, self.text = 0, False, []
 
-    def handle_starttag(self, tag, _):
+    def handle_starttag(self, tag, attributes):
         self.hidden += tag in self.HIDDEN
+        if tag == "a":
+            self.other = ("data-testid", "article-link") in attributes
         self.text.append("" if tag in self.INLINE else "\n")
 
     def handle_endtag(self, tag):
         self.hidden = max(0, self.hidden - (tag in self.HIDDEN))
+        self.other = self.other and tag != "a"
         self.text.append("" if tag in self.INLINE else "\n")
 
     def handle_data(self, data):
-        if not self.hidden:
+        if not self.hidden and not self.other:
             self.text.append(re.sub(r"\s+", " ", data))
 
 
@@ -124,12 +135,52 @@ def article(body):
     page.close()
     lines = [line.strip() for line in "".join(page.text).split("\n")]
     # The page's age changes every week, and any change means reading the text again.
-    return "\n".join(line for line in lines
-                     if line and not re.fullmatch(r"Updated .{1,40}", line))
+    lines = [line for line in lines if line and not re.fullmatch(r"Updated .{1,40}", line)]
+    # A heading, so that what stands below it does not count as part of the list above.
+    return "\n".join("# " + line if line == "Related Articles" else line for line in lines)
 
 
 def seal(text):
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def usable(id_, form=r"[\w-]{1,40}"):
+    """Whether an id can stand in the name of a source."""
+    return type(id_) in (str, int) and re.fullmatch(form, str(id_), re.A)
+
+
+def sound(source, thing):
+    """Raises for a program or a row that the rules could not be made from, and names what is
+    wrong with it. Nothing that HackerOne may leave empty counts as wrong."""
+    def need(good, what):
+        if not good:
+            raise FetchFailed(source, f"{what} has an unknown shape")
+
+    def text(value):
+        return value is None or isinstance(value, str)
+
+    about = thing.get("attributes")
+    need(isinstance(about, dict), "attributes")
+    for key in TEXTS[source]:
+        need(text(about.get(key)), key)
+    if source == "structured_scopes":
+        need(isinstance(about.get("asset_identifier"), str), "asset_identifier")
+    platform, exemplary = (about.get(f"{kind}_standards_exclusions") or []
+                           for kind in ("platform", "exemplary"))
+    need(isinstance(platform, list) and all(
+        isinstance(row, dict) and text(row.get("platform_standard"))
+        and text(row.get("justification")) for row in platform), "platform_standards_exclusions")
+    need(isinstance(exemplary, list) and all(map(text, exemplary)),
+         "exemplary_standards_exclusions")
+    files = thing.get("relationships") or {}
+    for key, nothing in (("attachments", {}), ("data", [])):
+        need(isinstance(files, dict), "relationships")
+        files = files.get(key) or nothing
+    need(isinstance(files, list), "attachments")
+    for file in files:
+        named = isinstance(file, dict) and (file.get("attributes") or {})
+        need(isinstance(named, dict) and usable(file.get("id")) and text(named.get("file_name")),
+             "attachments")
 
 
 class Run:
@@ -150,7 +201,8 @@ class Run:
         """(status, body) of the first answer that is not a passing fault."""
         # 409: a new version of the table went live while it was read.
         passing = {0, 429, 409} if source == "bounty_table" else {0, 429}
-        for wait in (*WAITS, None):
+        soon, later = list(WAITS), list(BUSY)
+        while True:
             at = self.now + int(time.monotonic() - self.started)
             try:
                 status, _, body = self.get(url, {"Accept": "application/json, text/html",
@@ -163,20 +215,30 @@ class Run:
             self.note(url, status, len(body), at)
             if status not in passing and status < 500:
                 return status, body
-            if wait is not None:
-                time.sleep(wait)
-        raise FetchFailed(source, f"status {status}" if status else "no answer")
+            waits = later if status == 429 else soon
+            if not waits:
+                raise FetchFailed(source, f"status {status}" if status else "no answer")
+            time.sleep(waits.pop(0))
 
     def data(self, source, url, kind):
-        """The `data` of an answer, which has to be a `kind`, and its `links`."""
+        """The `data` of an answer, which has to be a `kind`, and its `links`. A single object
+        may also come without `data` around it: the documentation shows a program with it, and
+        the API sends one without."""
         status, body = self.ask(source, url)
         if status != 200:
-            raise FetchFailed(source, f"status {status}")
+            hint = ", HackerOne refuses the username or the token" if status == 401 else ""
+            raise FetchFailed(source, f"status {status}{hint}")
         try:
             answer = json.loads(body.decode("utf-8"))
-            data, links = answer["data"], answer.get("links") or {}
-        except (ValueError, RecursionError, LookupError, TypeError, AttributeError):
-            raise FetchFailed(source, "the answer holds no data") from None
+        except (ValueError, RecursionError):
+            raise FetchFailed(source, "the answer is not JSON") from None
+        if not isinstance(answer, dict):
+            raise FetchFailed(source, "the answer has an unknown shape")
+        if kind is dict and "data" not in answer and isinstance(answer.get("attributes"), dict):
+            return answer, {}
+        if "data" not in answer:
+            raise FetchFailed(source, "the answer holds no data")
+        data, links = answer["data"], answer.get("links") or {}
         if not isinstance(data, kind) or not isinstance(links, dict):
             raise FetchFailed(source, "the answer has an unknown shape")
         return data, links
@@ -187,40 +249,56 @@ class Run:
         handle = fields.get("handle") if isinstance(fields, dict) else None
         if not isinstance(handle, str) or handle.lower() != self.handle.lower():
             raise FetchFailed("program", "the answer is about another program")
+        sound("program", program)
         return program
 
     def rows(self, source):
-        """All pages of a list. Reading goes on while there is a next page, even after a
-        short one: a server may hand out fewer rows than asked for."""
-        rows, seen, last = [], set(), 1
+        """All rows of a list. One that has more pages is read twice: a row that is removed
+        meanwhile moves another one to a page that was already read."""
+        rows, pages = self.pages(source)
+        if pages > 1:
+            before, (rows, _) = rows, self.pages(source)
+            if {str(r["id"]) for r in rows} != {str(r["id"]) for r in before}:
+                raise FetchFailed(source, "the list changed while it was read")
+        return rows
+
+    def pages(self, source):
+        """The rows of all pages, and how many pages there were. Reading goes on while there is
+        a next page, even after a short one: a server may hand out fewer rows than asked for.
+        It also goes on after a full page when none so far named a last one."""
+        rows, seen, last = [], set(), 0
         for number in range(1, MAX_PAGES + 1):
-            page, links = self.data(source, f"{API}{self.handle}/{source}?page%5Bsize%5D=100"
+            page, links = self.data(source, f"{API}{self.handle}/{source}?page%5Bsize%5D={PAGE}"
                                             f"&page%5Bnumber%5D={number}", list)
             for row in page:
                 id_ = row.get("id") if isinstance(row, dict) else None
-                if not isinstance(id_, (str, int)):
+                if not (usable(id_, "[0-9]{1,20}") if source == "structured_scopes"
+                        else usable(id_)):
                     raise FetchFailed(source, "a row has no id")
+                sound(source, row)
                 if str(id_) in seen:
                     raise FetchFailed(source, "a row came twice, so others may be missing")
                 seen.add(str(id_))
             rows += page
             named = re.search(r"page(?:%5B|\[)number(?:%5D|\])=([0-9]{1,9})",
                               str(links.get("last")), re.I)
-            last = max(last, int(named[1]) if named else 1)
-            if not page or not links.get("next"):
-                if number < last:
-                    raise FetchFailed(source, f"only {number} of {last} pages came")
-                return rows
+            last = max(last, int(named[1]) if named else 0)
+            if links.get("next"):
+                continue
+            if number < last:
+                raise FetchFailed(source, f"only {number} of {last} pages came")
+            # HackerOne has no more than MAX_PAGES for a list, so a full last one may be cut.
+            if len(page) != PAGE or last and number < MAX_PAGES:
+                return rows, number
         raise FetchFailed(source, f"more than {MAX_PAGES} pages")
 
     def bounty_table(self):
-        url = f"{API}{self.handle}/bounty_table"
+        """What the program pays, or None. No rule rests on it, so it stops no sync: the log of
+        requests says whether there is no table or no answer."""
         try:
-            return self.data("bounty_table", url, dict)[0]
-        except FetchFailed as failed:
-            if failed.why == "status 404":
-                return None
-            raise
+            return self.data("bounty_table", f"{API}{self.handle}/bounty_table", dict)[0]
+        except FetchFailed:
+            return None
 
     def core(self, copy):
         """The core ineligible page, or `copy` when that is whole and under a day old."""

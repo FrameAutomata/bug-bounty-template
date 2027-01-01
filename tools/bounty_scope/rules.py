@@ -28,20 +28,23 @@ MOST_DENIES = 5000  # hosts and paths that the text names, counted by line
 MOST_PATHS = 50_000  # the same paths, each counted on every host it is for
 
 NOT = r"(?:do|does|did|is|are|was|can|could|should|would|must|may|might|will|wo|ca) ?n[o']t"
+# A cross or a no-entry sign, as a symbol or by its name without the underscore.
+CROSS = "[\u274c\u274e\u2716-\u2718\u26d4\U0001f6ab]|:(?:x|noentry\\w*):"
 # With the subject on the same line, enough to ask the user.
 RESTRICTS = re.compile(
     rf"\b(?:{NOT}|not|dont|cant|no|nor|none|never|only|must|unless|except\w*|without|"
     r"limit(?:ed|s)?|prohibit\w*|forbid\w*|ban(?:s|ned)?|avoid\w*|refrain\w*|disallow\w*|"
     r"den(?:y|ied)|exclu\w+|restrict\w*|ineligible|unacceptable|illegal|unauthori[sz]ed|"
     r"unwelcome|permission|consent|approval|confidential\w*|non-?disclosure|stop|cease|halt|"
-    r"paus\w+|suspend\w*|closed|out[- ]of[- ]scope|off[- ]limits)\b")
+    r"paus\w+|suspend\w*|closed|out[- ]of[- ]scope|off[- ]limits)\b|" + CROSS)
 # Says that something is out: enough for a heading to speak for the list below it, and to
 # deny a host that is named on the line.
 EXCLUDES = re.compile(
     rf"\b(?:{NOT}|dont|never|not (?:\w+ ){{0,2}}(?:scope|eligible|allowed|accepted|permitted|"
     r"rewarded|authori[sz]ed|interested)|no (?:bounty|reward|testing)|out[- ]of[- ]scope|"
     r"off[- ]limits|exclu\w+|ineligible|unacceptable|prohibit\w*|forbid\w*|ban(?:s|ned)|avoid\w*|"
-    r"refrain\w*|disallow\w*|remov(?:ed|ing)|retired|no longer|non-?(?:qualifying|eligible))\b")
+    r"refrain\w*|disallow\w*|remov(?:ed|ing)|retired|no longer|non-?(?:qualifying|eligible))\b|"
+    + CROSS)
 # How a heading starts that takes its part out of an exclusion above it.
 IN_SCOPE = re.compile(r"in[- ]scope\b")
 EXCEPTS = re.compile(
@@ -62,6 +65,7 @@ RATE = re.compile(
 
 RULES_PAGE = re.compile(r"rules|scope|criteria|ineligible|terms|guideline|restriction|exclusion")
 BARE_PATH = re.compile(r"(?<![\w/.:<@})\]*-])/[A-Za-z][^\s\"'<>()|`,]*")
+FILE = re.compile(r"\{F(\d{1,20})\}")  # how HackerOne's markdown names an attached file
 ADDRESS = re.compile(r"(?:\[([^\[\]]*)\]\()?(https?://[^\s()<>\"']+)")
 
 
@@ -98,8 +102,12 @@ def sources(snapshot):
 
     def each(kind, rows, link, *keys):
         for row in sorted(rows, key=lambda r: (len(str(r["id"])), str(r["id"]))):
-            about = row["attributes"]
-            more = {"note_on": assets.shown(about["asset_identifier"])} if kind == "scope" else {}
+            about, more = row["attributes"], {}
+            if kind == "scope":
+                more["note_on"] = assets.shown(about["asset_identifier"])
+            if kind == "update":  # so that the user sees how old a line is
+                day = re.match(r"\d{4}-\d\d-\d\d(?!\d)", str(about.get("created_at")))
+                more["posted"] = day[0] if day else "on an unknown day"
             add(name_of(kind, row), link, *(about.get(key) for key in keys), **more)
 
     for name in ("policy", "introduction", "credential_instructions"):
@@ -117,9 +125,12 @@ def sources(snapshot):
 
 def standards(program):
     """The HackerOne standards the program does not follow, each with its reason."""
-    return [(s["platform_standard"], s.get("justification"))
+    def named(text):
+        return text if any(map(str.strip, split(text))) else "a standard without a name"
+
+    return [(named(s.get("platform_standard")), s.get("justification"))
             for s in program.get("platform_standards_exclusions") or []] + [
-            (s, None) for s in program.get("exemplary_standards_exclusions") or []]
+            (named(s), None) for s in program.get("exemplary_standards_exclusions") or []]
 
 
 # Words
@@ -201,9 +212,10 @@ class Book:
         return self.texts[source]["lines"][n - 1] if n else ""
 
     def quote(self, source, n):
-        """The line, and in `note_on` the asset when it stands in the note on one."""
+        """The line, in `note_on` the asset when it stands in the note on one, and in `posted`
+        the day of an update."""
         text = self.texts.get(source, {})
-        more = {"note_on": text["note_on"]} if "note_on" in text else {}
+        more = {key: text[key] for key in ("note_on", "posted") if key in text}
         return {"source": source, "line": n, "quote": clean(self.line(source, n)),
                 "link": text.get("link", ""), **more}
 
@@ -384,7 +396,8 @@ def build(snapshot, read, vocab):
     from_core(book, vocab, words)
     tripwires(book, denies, words, quoted)
     rates = from_rates(book, read.get("limits", []), words)
-    unread(book, snapshot["program"], read.get("links", []))
+    unread(book, [snapshot["program"].get("data", snapshot["program"]),
+                  *snapshot["structured_scopes"]], read.get("links", []))
     for asset in table["other"]:
         if not asset["in"] and asset["type"] not in assets.NAME_TYPES:
             book.notice("exclusion-not-understood", f"scope:{asset['asset']}",
@@ -409,6 +422,7 @@ def build(snapshot, read, vocab):
                       for line in text["lines"] if (words := normalise(clean(line)))},
             "program": {"submission_state": program.get("submission_state"),
                         "gateway": program.get("gateway"),
+                        "policy": bool(visible(program.get("policy") or "").strip()),
                         "open_scope": program.get("open_scope") is True}}
 
 
@@ -470,17 +484,22 @@ def from_program(book, snapshot, program, words):
     """The exclusions that HackerOne holds as fields."""
     for exclusion in snapshot["scope_exclusions"]:
         source = name_of("exclusion", exclusion)
+        if source not in book.texts:
+            book.notice("exclusion-without-text", source)
         # As a category "Rate limiting" stands for issues with it.
         category = normalise(exclusion["attributes"].get("category") or "") + " issues"
         for name in words.types(category) if source in book.texts else ():
             excuses = filter(None, map(excuse, book.texts[source]["lines"]))
             book.add(f"type:{name}", source, 1, "not_rewarded", "api", next(excuses, None))
     for i, (standard, _) in enumerate(standards(program), 1):
-        if name := words.type_of(standard.replace("_", " ")):
+        standard = standard.replace("_", " ")
+        one = words.type_of(standard)
+        names = [one] if one else words.types(f"{normalise(standard)} issues")
+        for name in names:
             for n, line in enumerate(book.texts[f"standard:{i}"]["lines"], 1):
                 if line.strip():
                     book.add(f"type:{name}", f"standard:{i}", n, "unclear", "api")
-        else:
+        if not names:
             book.notice("standard-unmapped", f"standard:{i}", 1)
     if program.get("ai_safe_harbor") is True:
         book.notice("ai-safe-harbor", rows=["method:ai-tools"])
@@ -493,10 +512,15 @@ def from_core(book, vocab, words):
             for name, entry in entries.items() if "core" in entry}
     for n, line in enumerate(book.texts.get("core", {}).get("lines", []), 1):
         text = normalise(line)
-        for row in [f"method:{m}" for m in words.methods(text)] + [
-                f"type:{t}" for t in words.types(text)]:
-            if row in ours:
-                book.add(row, "core", n, ours[row], "core", excuse(line))
+        named = [f"method:{m}" for m in words.methods(text)] + [
+            f"type:{t}" for t in words.types(text)]
+        ruled_out = text and book.heading("core", n)
+        for row in named:
+            # Under such a heading also what the vocabulary has no verdict for: a new ban.
+            if row in ours or ruled_out:
+                book.add(row, "core", n, ours.get(row, "unclear"), "core", excuse(line))
+        if ruled_out and not named:
+            book.notice("core-unmapped", "core", n)
     for row, verdict in ours.items():
         if not any(by == "core" for *_, by in book.found.get(row, ())):
             book.add(row, "core", 0, verdict, "core")
@@ -506,6 +530,11 @@ def from_core(book, vocab, words):
 def tripwires(book, denies, words, quoted):
     """Lines that restrict something and that the reader did not quote for it."""
     mapped = {source for row in book.found.values() for source, *_, by in row if by == "api"}
+    known = {(source, row) for row, found in book.found.items() for source, *_ in found}
+
+    def more(source, line):
+        return any((source, f"type:{t}") not in known for t in words.types(line))
+
     # Lines about one bug type often name others in passing. Those are left alone when the
     # reader found them asked for on a line that restricts nothing.
     typed = {(source, n) for (row, source), lines in quoted.items() if row.startswith("type:")
@@ -527,7 +556,11 @@ def tripwires(book, denies, words, quoted):
                     denies.tripwire(source, n)
             elif not RESTRICTS.search(line):
                 continue
-            # The details of an exclusion name other types only to explain it.
+            # The details of an exclusion often name other types only to explain it.
+            if source in mapped and more(source, line):
+                book.notice("exclusion-names-more", source, next(
+                    (n for n in numbers if more(source, normalise(text["lines"][n - 1]))),
+                    numbers[0]))
             passing = wanted if typed.issuperset((source, n) for n in numbers) else ()
             for row in [f"method:{m}" for m in words.methods(line)] + [
                     row for t in words.types(line)
@@ -576,21 +609,29 @@ def from_rates(book, limits, words):
             for (source, n), rate in found.items()]
 
 
-def unread(book, program, marked):
+def unread(book, things, marked):
     """Pages and files that may hold rules and that nobody here reads, and lines that are
     aimed at an AI or hidden from people."""
     for source, warned in book.warned.items():
         for i, code in warned.items():
             book.notice(code, source, i + 1)
-    files = program.get("data", program).get("relationships", {}).get("attachments", {})
-    for file in files.get("data") or []:
-        book.notice("unread-attachment", name_of("attachment", file),
-                    quote=clean(file["attributes"]["file_name"]))
+    listed = set()
+    for thing in things:
+        files = (thing.get("relationships") or {}).get("attachments") or {}
+        for file in files.get("data") or []:
+            title = (file.get("attributes") or {}).get("file_name")
+            title = clean(title or "a file without a name")
+            if asset := thing["attributes"].get("asset_identifier"):
+                title = f"{title}, with the asset {assets.shown(asset)}"
+            book.notice("unread-attachment", name_of("attachment", file), quote=title)
+            listed.add(str(file["id"]))
     for link in marked:
         if link["holds"] in ("rules", "scope", "exclusions"):
             book.notice("unread-link", link["source"], link["line"])
     for source, text in book.texts.items():
         for n, line in enumerate(text["lines"], 1):
+            if set(FILE.findall(line)) - listed and source != "core":
+                book.notice("unread-attachment", source, n)
             for title, url in ADDRESS.findall(plain(line)) if source != "core" else ():
                 host = re.split(r"[/?#:]", url.split("://", 1)[1].lower())[0]
                 if (not ("." + host).endswith((".hackerone.com", ".hackerone-user-content.com"))

@@ -358,6 +358,15 @@ class Sync(Case):
         self.world.sync()
         self.assertEqual(self.check(self.URL), "ask")
 
+    def test_a_program_without_a_policy(self):
+        about = self.world.attributes
+        about["introduction"], about["policy"] = about["policy"], None
+        for method in self.world.form["methods"]:
+            method["source"] = "introduction"
+        self.world.sync()
+        self.assertEqual(self.check(self.URL), "ask")
+        self.assertIn("HackerOne sent no policy text", self.why)
+
 
 class Command(Case):
     URL = "https://app.acme.test/"

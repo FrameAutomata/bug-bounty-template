@@ -229,6 +229,85 @@ class Sync(unittest.TestCase):
             self.assertIn("unread-text", [r["code"] for r in world.rules()["gate"]["reasons"]])
         self.assertTrue(world.sync())
 
+    def test_it_says_when_the_reader_starts_and_why_it_failed(self):
+        world = self.world
+        starts = "acme: Claude reads 2 texts. This can take up to ten minutes."
+        answer = world.top / "answer"
+        for said, why in (
+                ({"is_error": True, "api_error_status": 401, "result": "x\x1b[2J" + AI_LINE},
+                 "Claude refused the token (401)"),
+                ({"is_error": False, "structured_output": {**EMPTY, "methods": [
+                    {**method("dos", AI_LINE), "allowed_hosts": ["*"]}]}},
+                 "methods has other fields than the schema")):
+            answer.write_text(json.dumps(said))
+            self.assertFalse(world.sync(["cat", str(answer)]))
+            self.assertEqual(world.said[:2], [starts, f"acme: reader-failed: {why}"])
+        with mock.patch.object(service.reader, "validate", side_effect=KeyError("x\x1b[2J")):
+            self.assertFalse(world.sync())
+        self.assertEqual(world.said[1], "acme: reader-failed: KeyError")
+        self.assertTrue(world.sync())
+        self.assertEqual((world.said[0], len(world.said)), (starts, 2))
+        self.assertTrue(world.sync())
+        self.assertEqual(len(world.said), 1)  # the text is known, so nobody reads
+
+    def test_what_the_service_says_is_shown_at_once(self):
+        """Reading takes minutes, and an agent that waits sees the output only through a pipe."""
+        path, pipe, early = self.world.top / "sync.sock", io.BytesIO(), []
+
+        def answer(server):
+            with server.accept()[0] as line:
+                line.recv(99)
+                line.sendall(b"one\n")
+                until = time.monotonic() + 5
+                while not pipe.getvalue() and time.monotonic() < until:
+                    time.sleep(0.01)
+                early.append(pipe.getvalue())
+                line.sendall(b"two\n")
+
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(str(path))
+            server.listen()
+            thread = threading.Thread(target=answer, args=(server,))
+            thread.start()
+            out = io.TextIOWrapper(pipe, encoding="utf-8")
+            with mock.patch.object(service, "SOCKET", str(path)), contextlib.redirect_stdout(out):
+                service.ask_service("acme")
+            thread.join()
+            out.flush()
+            self.assertEqual((early, pipe.getvalue()), ([b"one\n"], b"one\ntwo\n"))
+
+    def test_assets_that_no_rule_can_hold_are_counted(self):
+        world = self.world
+        line = ("Assets in scope that give no host or repo, and stay blocked: 2."
+                " See rules/other-assets.md")
+        world.sync()
+        self.assertNotIn(line, world.said[-1])
+        world.scopes += [asset(7, "com.acme.app", "GOOGLE_PLAY_APP_ID"),
+                         asset(8, "Everything we run", "OTHER"),
+                         asset(9, "com.acme.old", "GOOGLE_PLAY_APP_ID", ok=False)]
+        world.sync()
+        self.assertIn(f"  {line}", world.said[-1])
+        for command, replies in ((program.show, ()), (program.approve, ("all", "y", "", "y"))):
+            user = User(*replies)
+            command(user.term, "acme", world.roots)
+            self.assertIn(line, user.text)
+
+    def test_a_program_that_has_no_policy(self):
+        world = self.world
+        about = world.attributes
+        about["introduction"], about["policy"] = about["policy"], None
+        for each in world.form["methods"]:
+            each["source"] = "introduction"
+        self.assertTrue(world.sync(), world.said)
+        self.assertEqual({r["code"] for r in world.rules()["gate"]["reasons"]},
+                         {"ai-tools", "policy"})
+        self.assertIn(f"- policy: {state.REASONS['policy']}", world.read("pending.md"))
+        user = User("all", "y", *["y"] * 9)
+        program.approve(user.term, "acme", world.roots)
+        self.assertIn("HackerOne sent no policy text. Read the program's page yourself", user.text)
+        self.assertIn(("permit", "policy"), world.decisions())
+        self.assertTrue(world.rules()["gate"]["open"])
+
     def test_rows_made_without_the_reader_are_not_what_the_next_ones_are_compared_with(self):
         world = self.world
         world.sync(["false"])
@@ -617,6 +696,13 @@ class Approve(unittest.TestCase):
             self.world.sync()
         self.assertRegex(self.approve("all", *[""] * 9), r"(?m)^  ! core-changed: .*clickjacking")
 
+    def test_a_notice_without_words_names_its_source(self):
+        self.world.lists["scope_exclusions"] = [
+            {"id": "31", "attributes": {"category": None, "details": None}}]
+        self.world.sync()
+        self.assertRegex(self.approve("all", *[""] * 9),
+                         r"(?m)^  ! exclusion-without-text, exclusion:31")
+
     def test_testing_is_blocked_while_an_approval_is_written(self):
         write, seen = state.write, []
 
@@ -870,6 +956,15 @@ class Reader(unittest.TestCase):
         for entry in ("!no.acme.test", "!shop.acme.test"):
             self.assertIn(entry, self.world.lines("scope.txt"))
         self.assertEqual(self.world.lines("paths.txt"), ["deny www.acme.test /merchant"])
+
+    def test_off_and_without_a_policy(self):
+        self.world.attributes["policy"] = None
+        self.turn("off")
+        self.sync()
+        self.assertEqual([r["code"] for r in self.world.rules()["gate"]["reasons"]],
+                         ["reader-off", "ai-tools", "policy"])
+        asked = json.loads(self.world.read("pending.json"))["items"]
+        self.assertIn("policy", [i["key"] for i in asked])
 
     def test_the_import_goes_on_without_a_reading(self):
         self.turn("off")
@@ -1334,7 +1429,7 @@ class Reader(unittest.TestCase):
         long = "Do not test these: " + ", ".join(f"h{n}.acme.test" for n in range(400))
         self.ban_ai()
         self.world.attributes["policy"] += f"{long}\n"
-        self.world.form["methods"].append(method("manual", long, "unclear"))
+        self.world.form["methods"].append(method("manual", f"{long}, too", "unclear"))
         self.sync()
         self.assertEqual((self.good, self.times()), (False, 1))
         self.assertEqual(self.status(), ["blocked", "reader-off"])

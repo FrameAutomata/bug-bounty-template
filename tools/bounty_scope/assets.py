@@ -16,7 +16,7 @@ from collections import Counter, namedtuple
 from fnmatch import fnmatchcase
 from urllib.parse import unquote
 
-HOST_TYPES = {"URL", "DOMAIN", "WILDCARD", "IP_ADDRESS", "CIDR", "OTHER"}
+HOST_TYPES = {"URL", "DOMAIN", "WILDCARD", "IP_ADDRESS", "CIDR", "API", "OTHER"}
 # Names of apps and things. com.acme.app and Acme.app read like hosts and are none.
 NAME_TYPES = {"APPLE_STORE_APP_ID", "TESTFLIGHT", "OTHER_IPA", "GOOGLE_PLAY_APP_ID",
               "OTHER_APK", "WINDOWS_APP_STORE_APP_ID", "DOWNLOADABLE_EXECUTABLES",

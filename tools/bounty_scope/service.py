@@ -150,7 +150,7 @@ def without_unsent(value):
 
 def rests_on_the_table(item):
     """Whether a question can be answered without anybody having read the text."""
-    return (item["key"].split(" ")[0] in ("host", "repo", "path", "submission", "gateway")
+    return (item["key"].split(" ")[0] in ("host", "repo", "path", "submission", "gateway", "policy")
             and not item.get("quotes") and not item.get("was_quotes"))
 
 
@@ -196,6 +196,7 @@ def evaluate(handle, roots):
     return {"active": active, "pending": pending, "generated": generated,
             "snapshot": folder.name, "fetched_at": snapshot["meta"]["fetched_at"],
             "text_sha": text_sha, "read_sha": read_sha, "off": off,
+            "unusable": sum(asset["in"] is True for asset in generated["other"]),
             **basis,
             "gate": state.gate(active, text_sha, read_sha, bool(off))}
 
@@ -266,6 +267,8 @@ def pending_md(handle, pending):
             lines.append(f"- A line takes away {md(', '.join(item['takes']))}\n")
         elif item["ask"] == "pick":
             continue
+        elif item["key"] in state.REASONS and not item["now"]:  # there is no value to show
+            lines.append(f"- {item['key']}: {state.REASONS[item['key']]}\n")
         else:
             lines.append(f"- {md(item['key'])}: {md(item.get('was') or 'new')} -> "
                          f"{md(item.get('now') or item['yes'])}\n")
@@ -330,7 +333,7 @@ def note_reading(home, handle, text_sha, ban):
          "at": last["at"] if same else newest(home, handle).name}))
 
 
-def read_stage(handle, roots, command):
+def read_stage(handle, roots, command, say=lambda text: None):
     home = roots.home(handle)
     with state.locked(home / "lock"):
         texts, text_sha = texts_of(load(newest(home, handle)))
@@ -339,6 +342,7 @@ def read_stage(handle, roots, command):
             if names := withheld(handle, roots):
                 raise Refused("reader-off: its text is not sent to Claude, because the user or"
                               f" the program is against it, under the name {', '.join(names)}")
+            say(f"{handle}: Claude reads {len(texts)} texts. This can take up to ten minutes.")
             try:
                 raw = reader.call(texts, command)
                 read = reader.validate(raw, texts)
@@ -346,7 +350,8 @@ def read_stage(handle, roots, command):
                 if reader.against_ai(raw):  # that much of a bad form counts
                     note_reading(home, handle, text_sha, True)
                 settle(home, time.time(), "reader-failed")
-                raise Refused(f"reader-failed: {type(error).__name__}") from None
+                why = error if isinstance(error, reader.BadForm) else type(error).__name__
+                raise Refused(f"reader-failed: {name(why)}") from None
         else:
             said = state.Said(state.read_decisions(roots.decisions, handle))
             if any(why == "read" for why, *_ in state.unanswered(said, bans(handle, roots, said))):
@@ -387,7 +392,7 @@ def documents(handle, view):
     rules_json = {"schema": 1, "program": handle, "snapshot": view["snapshot"],
                   "synced_at": view["fetched_at"], "text_sha": view["text_sha"],
                   "read_sha": view["read_sha"], "reading": view["reading"], "ban": view["ban"],
-                  "gate": view["gate"], **active}
+                  "gate": view["gate"], "unusable": view["unusable"], **active}
     return {
         "scope.txt": assets.scope_lines(active, handle),
         "paths.txt": assets.path_lines(active, handle),
@@ -398,6 +403,13 @@ def documents(handle, view):
         "pending.json": json.dumps({"schema": 1, "program": handle, **pending}, indent=1) + "\n",
         "pending.md": pending_md(handle, pending),
     }
+
+
+def unusable(about):
+    """A line on the assets in scope that no host or repo came from, when there are any."""
+    if about.get("unusable"):
+        yield (f"Assets in scope that give no host or repo, and stay blocked: {about['unusable']}."
+               " See rules/other-assets.md")
 
 
 def summary(handle, roots, view, now):
@@ -411,6 +423,7 @@ def summary(handle, roots, view, now):
         f"  assets: {counts or 'none'}",
         f"  active: {len(active['hosts'])} hosts, {len(active['denied'])} excluded,"
         f" {len(active['paths'])} paths, {len(active['repos'])} repos",
+        *(f"  {line}" for line in unusable(view)),
         f"  gate: {', '.join(r['code'] for r in view['gate']['reasons']) or 'open'}",
         f"  waiting: {', '.join(f'{asked.count(k)} {k}' for k in sorted(set(asked))) or 'nothing'},"
         f" {len(view['pending']['notices'])} notices"))
@@ -420,7 +433,7 @@ def sync(handle, roots, token_file, command, *, get=None, say=print):
     """All three stages. True when testing may go on."""
     fetch_stage(handle, roots, token_file, get=get)
     try:
-        read_stage(handle, roots, command)
+        read_stage(handle, roots, command, say)
     except Refused as why:
         say(f"{handle}: {why}")  # the structured rules still have to apply
     view = compile_stage(handle, roots)
@@ -448,7 +461,7 @@ def ask_service(handle):
         line.sendall(handle.encode() + b"\n")
         with line.makefile(encoding="utf-8", errors="replace") as said:
             for text in said:
-                print(shown(text))
+                print(shown(text), flush=True)  # the first line long before the last
 
 
 def sync_main(argv):

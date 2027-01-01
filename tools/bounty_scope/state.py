@@ -36,7 +36,10 @@ REASONS = {
     "reader-off": "The program's text is not sent to Claude, because the user or the program is"
                   " against it. So nobody has read its rules.",
     "submission": "The program is not open for reports.",
-    "gateway": "The program requires HackerOne's VPN, and the user has not confirmed it.",
+    "gateway": "The program requires HackerOne's VPN, or HackerOne does not say whether it does,"
+               " and the user has not confirmed it.",
+    "policy": "HackerOne sent no policy text for this program, and the user has not confirmed that"
+              " it has none.",
 }
 
 
@@ -65,8 +68,10 @@ def name(value):
 
 
 def place(e):
-    """Where a line stands. In the note on an asset, that asset is named."""
+    """Where a line stands. In the note on an asset, that asset is named, and for an update its
+    day."""
     note = f", in the note on {name(e['note_on'])[:80]}" if e.get("note_on") else ""
+    note += f", posted {name(e['posted'])}" if e.get("posted") else ""
     return name(e["source"]) + (f" {name(e['line'])}" if e["line"] else "") + note
 
 
@@ -288,7 +293,7 @@ def ask_lines(text, takes, shas, fixed):
             if deny_key(kind, x) not in fixed and x.get("rate") in (None, lowest):
                 alone.add(x["sha"])
             quotes.setdefault(x["sha"], {})[x["line"]] = {
-                k: x.get(k) for k in ("source", "line", "quote", "link", "note_on", "by")}
+                k: x.get(k) for k in ("source", "line", "quote", "link", "note_on", "posted", "by")}
     asked = [item(f"line {sha}", "permit", None, "pick", shas[sha], takes=list(takes[sha]),
                   quotes=[quotes[sha][n] for n in sorted(quotes[sha])]) for sha in alone]
     return sorted(asked, key=lambda i: (i["quotes"][0]["source"], i["quotes"][0]["line"]))
@@ -653,7 +658,7 @@ def settle_program(program, previous, said, seen):
     states, closed, items = {}, [], []
     for key, value, fine in (
             ("submission", program.get("submission_state"), "open"),
-            ("gateway", program.get("gateway"), False)):
+            ("gateway", program.get("gateway"), False), ("policy", program.get("policy"), True)):
         if type(value) is type(fine) and value == fine:
             continue
         old = previous.get(key)

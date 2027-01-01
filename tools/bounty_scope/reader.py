@@ -85,24 +85,39 @@ def call(sources, command, seconds=600):
     try:
         with tempfile.TemporaryDirectory() as empty:
             done = subprocess.run(command, input=text.encode(), capture_output=True, cwd=empty,
-                                  env=keep, timeout=seconds, check=True)
-        out = json.loads(done.stdout)
+                                  env=keep, timeout=seconds)
     except subprocess.TimeoutExpired:
         raise BadForm(f"the reader took longer than {seconds} seconds") from None
-    except subprocess.CalledProcessError as error:
-        raise BadForm(f"the reader stopped with exit code {error.returncode}") from None
-    except (OSError, ValueError, RecursionError) as error:
-        raise BadForm(f"the reader did not run or gave no JSON ({type(error).__name__})") from None
-    if isinstance(out, dict) and {"is_error", "structured_output"} & set(out):
-        if out.get("is_error") is not False:
-            raise BadForm("the reader reported an error")
-        out = out.get("structured_output")
+    except OSError as error:
+        raise BadForm(f"the reader did not start ({type(error).__name__})") from None
+    try:
+        out = json.loads(done.stdout)
+    except (ValueError, RecursionError):
+        out = None
+    wrapped = isinstance(out, dict) and {"is_error", "structured_output"} & set(out)
+    if wrapped and out.get("is_error") is not False:
+        raise BadForm(trouble(out))  # first, since Claude Code also ends with 1 then
+    if done.returncode:
+        raise BadForm(f"the reader stopped with exit code {done.returncode}")
+    out = out.get("structured_output") if wrapped else out
     if not isinstance(out, dict):
         raise BadForm("the reader gave no form")
     return out
 
 
-def check(value, schema, where="the form"):
+def trouble(out):
+    """Why Claude Code gave no form, in our words. Its own can hold some of the text."""
+    status, kind = out.get("api_error_status"), str(out.get("subtype"))
+    if type(status) is int:
+        return {401: "Claude refused the token", 403: "Claude does not allow this token to do it",
+                429: "the plan's limit is used up, or Claude is busy",
+                529: "Claude is overloaded"}.get(status, "Claude gave an error") + f" ({status})"
+    return {"error_max_budget_usd": "the reading reached its cost limit",
+            "error_max_turns": "Claude gave no good form in the tries it has",
+            }.get(kind, "the reader reported an error")
+
+
+def check(value, schema, longest, where="the form"):
     """The part of JSON Schema that SCHEMA uses."""
     kinds = schema.get("type", [])
     fits = {"object": isinstance(value, dict), "array": isinstance(value, list),
@@ -112,18 +127,18 @@ def check(value, schema, where="the form"):
         raise BadForm(f"{where} has the wrong type")
     if "enum" in schema and value not in schema["enum"]:
         raise BadForm(f"{where} holds a value that is not on its list")
-    if isinstance(value, str) and len(value) > LONGEST:
+    if isinstance(value, str) and len(value) > longest:
         raise BadForm(f"{where} is too long")
     if isinstance(value, list):
         if len(value) > MOST_ROWS:
             raise BadForm(f"{where} has too many rows")
         for item in value:
-            check(item, schema["items"], where)
+            check(item, schema["items"], longest, where)
     if isinstance(value, dict):
         if set(value) - set(schema["properties"]) or set(schema["required"]) - set(value):
             raise BadForm(f"{where} has other fields than the schema")
         for key, item in value.items():
-            check(item, schema["properties"][key], key)
+            check(item, schema["properties"][key], longest, key)
 
 
 def matching(quote, lines):
@@ -188,7 +203,8 @@ def against_ai(raw):
 def validate(raw, sources):
     """The form with a line number for every quote. What did not check out is in `dropped`, and
     for each rule in `misquoted` with the words and the verdict that the reader gave."""
-    check(raw, SCHEMA)
+    # A quote may be a whole line, however long that is.
+    check(raw, SCHEMA, max([LONGEST, *(len(line) for s in sources for line in s["lines"])]))
     texts = {s["id"]: s["lines"] for s in sources}
     compared = {id_: [normalise(line) for line in lines] for id_, lines in texts.items()}
     form = {name: [] for name in SCHEMA["properties"]} | {

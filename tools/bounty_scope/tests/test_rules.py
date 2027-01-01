@@ -15,6 +15,7 @@ GATED = ("ai-tools", "automated-scanning", "brute-force", "dos", "social-enginee
 HUNTING = Path(__file__).resolve().parents[3] / ".claude/skills/web-hunting/references"
 
 CORE = """Core ineligible findings
+Vulnerabilities only affecting users of unsupported or end-of-life browsers
 Clickjacking on pages with no sensitive actions
 Cross-Site Request Forgery (CSRF) on forms with no sensitive actions (e.g., Logout)
 Permissive CORS configurations without demonstrated security impact
@@ -25,7 +26,7 @@ Tabnabbing
 Broken link hijacking
 Content spoofing and text injection issues
 Self-exploitation, such as self-XSS or self-DoS
-Attacks requiring MITM or physical access to a user's device
+Attacks requiring physical access to a device (unless explicitly in scope)
 SSL/TLS configurations
 Lack of SSL pinning, lack of jailbreak detection
 Cookie handling, such as missing HttpOnly flags
@@ -203,6 +204,21 @@ class Methods(unittest.TestCase):
         core = CORE.replace("CSV injection", "Comma Separated Values (CSV) injection")
         self.assertEqual(codes(build(snapshot(core=core))), [])
 
+    def test_a_ban_that_is_new_on_the_core_page(self):
+        permit = "You may use automated tools."
+        new = "Automated scanning of production systems"
+        built = build(snapshot(permit, core=f"{CORE}\n{new}\nAttacks with a trebuchet"), methods=[
+            says("automated-scanning", "allowed", permit)])
+        self.assertEqual(verdict(built, "method:automated-scanning"), "unclear")
+        self.assertIn(new, quotes(built, "method:automated-scanning", "core"))
+        notice, = built["notices"]
+        self.assertEqual((notice["code"], notice["quote"]),
+                         ("core-unmapped", "Attacks with a trebuchet"))
+        # Above that heading the page names things that are not worth a reward, or only examples.
+        built = build(snapshot(permit, core=CORE.replace("Tabnabbing", f"Tabnabbing\n{new}")),
+                      methods=[says("automated-scanning", "allowed", permit)])
+        self.assertEqual(verdict(built, "method:automated-scanning"), "allowed")
+
     def test_a_core_page_that_lost_its_lines_bans_all_the_same(self):
         built = build(snapshot(core="This page has moved."))
         self.assertEqual((verdict(built, "method:dos"), verdict(built, "type:clickjacking")),
@@ -342,7 +358,10 @@ class Tripwires(unittest.TestCase):
                        "You must never use:\n\n1. Port scans",
                        "# Not allowed\n## On the web\n### Tools\n- Port scans",
                        "- Things we do not accept:\n  - Port scans", "Prohibited\n- Port scans",
-                       "Please do not use:\nPort scans", "Not allowed:\n\nTools:\n- Port scans"):
+                       "Please do not use:\nPort scans", "Not allowed:\n\nTools:\n- Port scans",
+                       "- Not allowed\n  - Port scans", "1. Not allowed\n   - Port scans",
+                       "Not allowed:\n<h3>Tools</h3>\n- Port scans",
+                       "**Not allowed**\n<h3>Tools</h3>\n- Port scans"):
             built = self.scan(*layout.split("\n"))
             self.assertEqual(verdict(built, "method:automated-scanning"), "unclear", layout)
             # The item alone reads like a permission, so the heading is shown with it.
@@ -352,9 +371,35 @@ class Tripwires(unittest.TestCase):
         for layout in ("## Out of scope\n- Spam\n## Welcome\n- Port scans",
                        "Please do not use:\nPhishing\n\nPort scans are fine.",
                        "Please do not use:\n- Phishing\nPort scans are fine.",
-                       "We do not accept:\n- Spam\n\nTools we like:\n- Port scans"):
+                       "We do not accept:\n- Spam\n\nTools we like:\n- Port scans",
+                       "- Not allowed\n  - Phishing\n- Port scans"):
             self.assertEqual(verdict(self.scan(*layout.split("\n")), "method:automated-scanning"),
                              "allowed", layout)
+
+    def test_a_line_in_html_is_read_with_the_one_before(self):
+        self.assertEqual(verdict(self.scan("<h3>Port scans", "are not allowed</h3>"),
+                                 "method:automated-scanning"), "unclear")
+        permit = "Automated scanning is allowed with these limits"
+        for limit in ("<li>never on production</li>", "<h4>only with our permission</h4>"):
+            built = build(snapshot(f"{permit}\n{limit}"),
+                          methods=[says("automated-scanning", "allowed", permit)])
+            self.assertEqual(verdict(built, "method:automated-scanning"), "unclear", limit)
+
+    def test_a_cross_says_no(self):
+        for cross in ("\u274c", "\u26d4", "\u26d4\ufe0f", "\U0001f6ab", "\u2717", "\u2716\ufe0f",
+                      ":x:", ":no_entry:", ":no_entry_sign:"):
+            for layout in (f"| Port scans | {cross} |", f"{cross} Port scans",
+                           f"### {cross} Tools\n- Port scans"):
+                built = self.scan(*layout.split("\n"))
+                self.assertEqual(verdict(built, "method:automated-scanning"), "unclear", layout)
+            # When the reader takes it for a permission, the question about that has a notice.
+            line = f"| Port scans | {cross} |"
+            built = build(snapshot(line), methods=[says("automated-scanning", "allowed", line)])
+            self.assertEqual(codes(built, "permit-with-limits"),
+                             [("permit-with-limits", "policy", 1)], line)
+        for line in ("| Port scans | \u2705 |", ":white_check_mark: Port scans",
+                     "Port scans :xyz:"):
+            self.assertEqual(verdict(self.scan(line), "method:automated-scanning"), "allowed", line)
 
     def test_a_heading_that_brings_back_into_scope(self):
         for layout in ("## Out of scope\n- Spam\n### In scope\n- Port scans",
@@ -758,6 +803,48 @@ class Types(unittest.TestCase):
         self.assertEqual(codes(built, "exclusion-unmapped"),
                          [("exclusion-unmapped", "exclusion:2", 1)])
 
+    def test_an_exclusion_that_names_more_than_its_category(self):
+        shot = snapshot(exclusions=[
+            exclusion("Clickjacking", "On any page.\nThe same goes for logout CSRF.", 1),
+            exclusion("Open redirect", "Open redirects of any kind.", 2)])
+        line = "The same goes for logout CSRF."
+        for rows, noted in (({}, [("exclusion-names-more", "exclusion:1", 3)]),
+                            ({"bug_types": [says("csrf-login-logout", "not_rewarded", line,
+                                                 "exclusion:1")]}, [])):
+            built = build(shot, **rows)
+            self.assertEqual(codes(built), noted)
+            self.assertEqual(verdict(built, "type:clickjacking"), "not_rewarded")
+        self.assertIn(line, quotes(built, "type:csrf-login-logout"))
+        # Of a sentence over more rows, the notice shows the one with the other type.
+        built = build(snapshot(exclusions=[
+            exclusion("Clickjacking", "on any page,\nand logout CSRF too", 1)]))
+        self.assertEqual(codes(built), [("exclusion-names-more", "exclusion:1", 3)])
+
+    def test_an_exclusion_without_a_word(self):
+        built = build(snapshot(exclusions=[exclusion(None, None, 1), exclusion(" ", "", 2),
+                                           exclusion("Clickjacking", None, 3)]))
+        self.assertEqual(codes(built), [("exclusion-without-text", "exclusion:1", 0),
+                                        ("exclusion-without-text", "exclusion:2", 0)])
+
+    def test_old_browsers_take_no_words_from_another_type(self):
+        for line in ("Known unsupported browser vulnerabilities are out of scope.",
+                     "Publicly known obsolete browser vulnerabilities are not accepted."):
+            built = build(snapshot(line, weaknesses=[weakness("Outdated part", "cwe-1104", 9)]))
+            self.assertEqual(verdict(built, "type:known-cve"), "unclear", line)
+            self.assertEqual(verdict(built, "type:outdated-browser"), "not_rewarded", line)
+
+    def test_what_the_core_list_no_longer_names(self):
+        """Man in the middle went from HackerOne's page, so only the program rules on it."""
+        listed = [weakness("Man-in-the-Middle", "cwe-300", 9)]
+        built = build(snapshot(weaknesses=listed))
+        self.assertEqual((verdict(built, "type:mitm"), verdict(built, "type:physical-access")),
+                         ("allowed", "not_rewarded"))
+        self.assertEqual(verdict(build(snapshot(weaknesses=[])), "type:mitm"), "unclear")
+        by_number = build(snapshot(weaknesses=[weakness("Channel in reach", "cwe-300", 9)]))
+        self.assertEqual(verdict(by_number, "type:mitm"), "allowed")
+        line = "Attacks that need a MITM position are out of scope."
+        self.assertEqual(verdict(build(snapshot(line, weaknesses=listed)), "type:mitm"), "unclear")
+
     def test_special_and_general_types(self):
         line = "Self-XSS is not accepted."
         built = build(snapshot(line), bug_types=[says("self-xss", "not_rewarded", line)])
@@ -767,6 +854,19 @@ class Types(unittest.TestCase):
         built = build(snapshot(line), bug_types=[says("xss", "not_rewarded", line)])
         self.assertEqual([verdict(built, f"type:{t}") for t in ("xss", "self-xss", "dom", "idor")],
                          ["not_rewarded", "not_rewarded", "not_rewarded", "allowed"])
+
+    def test_a_standard_that_names_two_types(self):
+        for standard, types in (("XSS in outdated browsers", ["xss"]),
+                                ("PHYSICAL_ACCESS_OR_MITM", ["physical-access", "mitm"]),
+                                ("XSS, IDOR and rate limiting",
+                                 ["xss", "idor", "rate-limit-missing"])):
+            built = build(snapshot(
+                weaknesses=[*LISTED, weakness("Man-in-the-Middle", "cwe-300", 99)],
+                platform_standards_exclusions=[
+                    {"platform_standard": standard, "justification": "We do not follow it."}]))
+            self.assertEqual([verdict(built, f"type:{t}") for t in types],
+                             ["unclear"] * len(types), standard)
+            self.assertEqual(codes(built), [])
 
     def test_standards_the_program_does_not_follow(self):
         built = build(snapshot(
@@ -1010,11 +1110,13 @@ class Limits(unittest.TestCase):
 
 class Other(unittest.TestCase):
     def test_the_program(self):
-        self.assertEqual(build(snapshot())["program"],
-                         {"submission_state": "open", "gateway": False, "open_scope": False})
-        odd = snapshot(submission_state="paused", gateway=None, open_scope="yes")
-        self.assertEqual(build(odd)["program"],
-                         {"submission_state": "paused", "gateway": None, "open_scope": False})
+        self.assertEqual(build(snapshot("Be nice."))["program"], {
+            "submission_state": "open", "gateway": False, "policy": True, "open_scope": False})
+        odd = snapshot(None, submission_state="paused", gateway=None, open_scope="yes")
+        self.assertEqual(build(odd)["program"], {
+            "submission_state": "paused", "gateway": None, "policy": False, "open_scope": False})
+        for nothing in ("", " \n\t", "\u200b\ufeff", "\u3164"):
+            self.assertIs(build(snapshot(nothing))["program"]["policy"], False, repr(nothing))
         del odd["program"]["data"]["attributes"]["submission_state"]
         self.assertIsNone(build(odd)["program"]["submission_state"])
 
@@ -1030,6 +1132,42 @@ class Other(unittest.TestCase):
                          [("unread-link", "policy", n) for n in (1, 4, 5)])
         file, = [n for n in built["notices"] if n["code"] == "unread-attachment"]
         self.assertEqual(file["quote"], "scope[2J.pdf")
+
+    def test_an_asset_with_a_member_named_data(self):
+        built = build(snapshot(scopes=[{**scope("api.acme.test", 7), "data": None}]))
+        self.assertEqual(codes(built, "unread-attachment"), [])
+
+    def test_a_standard_without_a_name(self):
+        for nothing in (None, "", " ", "\n", "\t", "\u2003", "\ufeff", "\xa0"):
+            for about in ({"exemplary_standards_exclusions": [nothing]},
+                          {"platform_standards_exclusions": [
+                              {"platform_standard": nothing, "justification": None}]}):
+                built = build(snapshot(**about))
+                self.assertEqual(codes(built), [("standard-unmapped", "standard:1", 1)], about)
+
+    def test_files_of_an_asset_and_files_named_in_a_text(self):
+        """{F12} is how HackerOne's markdown shows a file, and only some are on a list."""
+        api = scope("api.acme.test", 7, "See {F32} and {F33}.")
+        api["relationships"] = {"attachments": {"data": [
+            {"id": "32", "attributes": {"file_name": "limits.pdf"}}]}}
+        shot = snapshot("Read {F31} first.\nAnd {F32}.\nNot {F} or F99.", scopes=[api])
+        found = {(n["source"], n["line"]): n["quote"] for n in build(shot)["notices"]
+                 if n["code"] == "unread-attachment"}
+        self.assertEqual(found, {
+            ("attachment:32", 0): "limits.pdf, with the asset api.acme.test",
+            ("policy", 1): "Read {F31} first.", ("scope:7", 1): "See {F32} and {F33}."})
+
+    def test_an_update_shows_its_day_and_lifts_nothing(self):
+        pause, on = (update("News", line, n) for n, line in enumerate((
+            "Testing is paused until further notice.", "Testing is open again."), 4))
+        pause["attributes"]["created_at"] = "2021-01-05T10:00:00.000Z"
+        on["attributes"]["created_at"] = None
+        built = build(snapshot(updates=[pause, on]))
+        self.assertEqual(verdict(built, "method:manual"), "unclear")
+        line, = [e for e in row(built, "method:manual")["evidence"] if "paused" in e["quote"]]
+        self.assertEqual(state.place(line), "update:4 2, posted 2021-01-05")
+        self.assertEqual({s["id"]: s.get("posted") for s in rules.sources(snapshot(
+            "Hi.", updates=[on]))}, {"policy": None, "update:5": "on an unknown day", "core": None})
 
 
 PIECES = ["do not", "never", "out of scope", "allowed", "scanning", "AI tools", "agents:", "XSS",

@@ -71,7 +71,8 @@
     "user-enumeration": {"cwe": ["cwe-203", "cwe-204"], "words": ["(user ?(name)?|account|e-?mail)s? enumeration", "enumerat\\w+ (of )?(\\w+ )?(user|account|e-?mail)\\w*"]},
     "rate-limit-missing": {"core": "not_rewarded", "cwe": ["cwe-307", "cwe-799"], "words": ["(missing|lack of|lacking|no|absent|insufficient|bypass\\w*) (\\w+ ){0,3}rate[- ]?limit\\w*", "rate[- ]?limit\\w* (issue|bypass|vulnerabilit|finding|bug)\\w*", "(issue|vulnerabilit|finding|bug)\\w* (\\w+ ){0,3}rate[- ]?limit\\w*"]},
     "physical-attack": {"core": "banned", "words": ["physical (\\w+ ){0,3}(facilit|offic|building|data ?cent|propert|premis)\\w*"]},
-    "physical-access": {"core": "not_rewarded", "cwe": ["cwe-300"], "words": ["physical (access|attacks?|security)", "mitm", "man[- ]in[- ]the[- ]middle"]},
+    "physical-access": {"core": "not_rewarded", "words": ["physical (access|attacks?|security)"]},
+    "mitm": {"cwe": ["cwe-300"], "words": ["mitm", "man[- ]in[- ]the[- ]middle"]},
     "spam": {"core": "banned", "words": ["spam\\w*", "(e-?mail|sms|message|form|notification)s? (bomb|flood)\\w*"]},
     "dos-bug": {"core": "banned", "cwe": ["cwe-400", "cwe-770", "cwe-730", "cwe-674", "cwe-834", "cwe-1333", "cwe-776"], "words": ["(?<!self-)d?dos", "denial[- ]of[- ]services?", "(resource|memory|cpu) (exhaustion|consumption)", "redos", "excessive (\\w+ )?(traffic|requests?)"]},
     "subdomain-takeover": {"words": ["(sub)?domain take[- ]?overs?", "dangling (dns|cnames?|records?)( records?)?"]},
@@ -99,6 +100,7 @@
     "info-disclosure": {"cwe": ["cwe-200", "cwe-201", "cwe-359", "cwe-497", "cwe-532", "cwe-538", "cwe-548"], "words": ["information (disclos|expos|leak)\\w*", "(sensitive )?data (expos|leak)\\w*"]},
     "known-cve": {"cwe": ["cwe-1104", "cwe-1395"], "words": ["(known|published|public|publicly disclosed) (\\w+ ){0,2}(cves?|vulnerabilit\\w*)", "cves?(-\\d+)*", "(outdated|vulnerable|third[- ]party) (components?|librar\\w*|dependenc\\w*)", "(zero|0)[- ]?days?"]},
     "memory-corruption": {"cwe": ["cwe-119", "cwe-120", "cwe-121", "cwe-122", "cwe-124", "cwe-125", "cwe-126", "cwe-127", "cwe-131", "cwe-134", "cwe-190", "cwe-191", "cwe-193", "cwe-415", "cwe-416", "cwe-476", "cwe-787", "cwe-843"], "words": ["(buffer|heap|stack|integer) (over|under)flows?", "memory corruption", "use[- ]after[- ]free", "out[- ]of[- ]bounds (reads?|writes?)"]},
-    "weak-crypto": {"cwe": ["cwe-310", "cwe-319", "cwe-320", "cwe-321", "cwe-323", "cwe-325", "cwe-326", "cwe-327", "cwe-328", "cwe-330", "cwe-338", "cwe-347", "cwe-916"], "words": ["weak (crypto|encrypt|hash)\\w*", "cryptograph\\w+ (issue|weakness|flaw)\\w*"]}
+    "weak-crypto": {"cwe": ["cwe-310", "cwe-319", "cwe-320", "cwe-321", "cwe-323", "cwe-325", "cwe-326", "cwe-327", "cwe-328", "cwe-330", "cwe-338", "cwe-347", "cwe-916"], "words": ["weak (crypto|encrypt|hash)\\w*", "cryptograph\\w+ (issue|weakness|flaw)\\w*"]},
+    "outdated-browser": {"core": "not_rewarded", "words": ["(unsupported|outdated|obsolete|end[- ]of[- ]life|eol)( or [\\w-]+)? (web )?(browsers?|operating systems?)"]}
   }
 }

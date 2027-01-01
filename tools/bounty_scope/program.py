@@ -108,7 +108,12 @@ def headline(item):
     if kind == "submission":
         return f"the program is not open for reports. Its state: {name(item['now'])}"
     if kind == "gateway":
-        return "the program requires HackerOne's VPN. Allow it only when you are connected."
+        return ("the program requires HackerOne's VPN. Allow it only when you are connected."
+                if item["now"] is True else "HackerOne does not say whether the program requires"
+                " its VPN. You may no longer see this program: check its page.")
+    if kind == "policy":
+        return ("HackerOne sent no policy text. Read the program's page yourself, and allow it"
+                " only when there is no policy.")
     now = item["now"] or "no longer mentioned"
     if item["was"] in (None, now):
         return f"{what}: {now}"
@@ -214,8 +219,8 @@ def describe(term, items, notices):
     if notices:
         term.say("Notices: lines to read yourself. They permit nothing.")
         for n in notices:
-            where = f", {place(n)}" if n["line"] else ""
             words = f'"{shown(n["quote"])}"' if n["quote"] else name(", ".join(n["rows"]))
+            where = f", {place(n)}" if n["line"] or not words else ""
             term.say(f"  ! {name(n['code'])}{where}{': ' if words else ''}{words}")
         term.say()
     if items:
@@ -279,6 +284,8 @@ def show(term, handle, roots):
     verdicts = [f"{name(m)} {name(v)}" for m, v in sorted(rules["methods"].items())]
     term.say(f"  methods: {', '.join(verdicts)}")
     term.say(f"  rate: {name(rules['rate'])}  headers: {name(', '.join(rules['headers']) or '-')}")
+    for line in service.unusable(rules):
+        term.say(f"  {line}")
     counts = pending["counts"]
     term.say(f"  allowed without a question: {counts['listed']} bug types on the program's list,"
              f" {counts['silence']} methods that no line restricts")
@@ -338,6 +345,8 @@ def finish(term, handle, roots):
     rules = service.stored(roots.home(handle) / "rules.json", handle)
     for reason in rules["gate"]["reasons"]:
         term.say(f"Testing is blocked: {name(reason['text'])}")
+    for line in service.unusable(rules):
+        term.say(line)
     stopped = state.freshness(service.text_of(roots.home(handle) / "status"), time.time())
     if rules["gate"]["open"]:
         term.say("Written. " + (f"Testing stays blocked until this works: sync-program {handle}"

@@ -105,14 +105,14 @@ class InScope(unittest.TestCase):
             self.assertEqual(self.one(identifier), entry)
 
     def test_every_type_that_can_be_a_host(self):
-        for type in ("URL", "DOMAIN", "WILDCARD", "IP_ADDRESS", "CIDR", "OTHER"):
+        for type in ("URL", "DOMAIN", "WILDCARD", "IP_ADDRESS", "CIDR", "API", "OTHER"):
             self.assertEqual(self.one("*.acme.test", type), "*.acme.test")
 
     def test_a_name_that_only_looks_like_a_host_is_none(self):
         for identifier, type in (
                 ("Acme.app", "DOWNLOADABLE_EXECUTABLES"), ("com.acme.biz", "GOOGLE_PLAY_APP_ID"),
-                ("com.acme.app", "APPLE_STORE_APP_ID"), ("api.acme.test", "API"),
-                ("x.acme.test", "QUANTUM_THING"), ("x.acme.test", None), ("x.acme.test", "url")):
+                ("com.acme.app", "APPLE_STORE_APP_ID"), ("x.acme.test", "QUANTUM_THING"),
+                ("x.acme.test", None), ("x.acme.test", "url")):
             self.assertEqual(self.one(identifier, type), "type")
 
     def test_an_unknown_type_is_counted(self):

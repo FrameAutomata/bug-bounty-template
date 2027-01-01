@@ -175,6 +175,8 @@ def governed(lines, says, titled=False, lifts=lambda words: False):
         if depth < 8 or words.endswith(":") or depth == 8 and len(words) <= 80:
             depth = 7.5 if depth == 8 and words.endswith(":") else depth
             above.append((depth, i, True if says(words) else False if lifts(words) else None))
+        elif depth > 8 and len(words) <= 80 and says(words):
+            above.append((depth, i, True))  # a list item, for the deeper ones below it
         elif (rest and says(row := ending(lines[rest[-1]])) and len(row) <= 80
               and row[-1] not in ".!?"):
             # Too long for a heading, but its last row is one in lower case: "not allowed".
